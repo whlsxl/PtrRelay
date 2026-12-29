@@ -65,6 +65,7 @@ int hub_literal(int row, int enabled);
 int hub_aligned(int row);
 int hub_literal_enabled(int row);
 void hub_clipboard(const char *(*readText)(void));
+int hub_bluetooth_name(const char *id, const char *name);
 void hub_ble(const char *id, int connected,
              void (*send)(const char *, const uint8_t *, int));
 const uint8_t *hub_descriptor(int *length);

@@ -42,6 +42,8 @@ struct ReportQueue {
     pending.append(report)
   }
 
+  mutating func take() -> Report? { pending.isEmpty ? nil : pending.removeFirst() }
+
   mutating func drain(_ transmit: (Report) -> Bool) {
     while let next = pending.first, transmit(next) { pending.removeFirst() }
   }

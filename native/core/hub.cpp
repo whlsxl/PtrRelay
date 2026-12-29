@@ -854,7 +854,9 @@ void hub_tick() {
       return d->enabled && !d->phone && d->id.rfind("ADB ", 0) == 0;
     });
     nextScan = now() + (missing ? 1500 : 5000);
-    if (prefs["mode"] == "AOA") {
+    if (nativeHost && prefs["mode"] == "Bluetooth") {
+      nextScan = UINT64_MAX;
+    } else if (prefs["mode"] == "AOA") {
       if (prefs["autoUSB"] == "1")
         scanUSB();
       else {
@@ -1207,6 +1209,12 @@ void hub_clipboard(const char *(*cb)()) { clipboard = cb; }
 const uint8_t *hub_descriptor(int *size) {
   *size = sizeof descriptor;
   return descriptor;
+}
+int hub_bluetooth_name(const char *id, const char *name) {
+  auto d = find("BLE " + string(id));
+  if (!d || !d->online) return 0;
+  d->name = name && *name ? name : "蓝牙设备";
+  return 1;
 }
 void hub_ble(const char *id, int connected,
              void (*send)(const char *, const uint8_t *, int)) {

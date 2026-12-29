@@ -13,6 +13,7 @@ private var reports: [[UInt8]] = []
     hub_init(root.path, root.path)
     defer { hub_shutdown() }
     hub_display(1600, 1000)
+    hub_set("mode", "Bluetooth")
     hub_start(1)
     precondition(hub_running() == 1)
     hub_ble("mock", 1) { _, bytes, count in
@@ -20,6 +21,10 @@ private var reports: [[UInt8]] = []
     }
     hub_tick()
     precondition(hub_ready(0) == 1)
+    precondition(hub_bluetooth_name("mock", "Demo Tablet") == 1)
+    precondition(String(cString: hub_name(0)) == "Demo Tablet")
+    precondition(hub_sync(0, 1) == 0)
+    precondition(!String(cString: hub_log()).contains("ADB"))
     var x: Int32 = 0, y: Int32 = 0
     for side: Int32 in 0...3 {
       precondition(hub_center(0, side) == 1)

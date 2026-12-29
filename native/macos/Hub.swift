@@ -1,5 +1,5 @@
 import AppKit
-import CoreBluetooth
+import IOBluetooth
 import SwiftUI
 
 
@@ -10,136 +10,6 @@ private func readPasteboard() -> UnsafePointer<CChar>? {
   return UnsafePointer(pasteBuffer)
 }
 
-final class Radio: NSObject, CBPeripheralManagerDelegate {
-  static let shared = Radio()
-  var manager: CBPeripheralManager?
-  var reports = [CBMutableCharacteristic]()
-  private var queues = [UUID: ReportQueue]()
-  var clients = [UUID: CBCentral]()
-  var active = false
-  var status = "蓝牙已关闭"
-  func enable(_ on: Bool) {
-    active = on
-    if !on {
-      manager?.stopAdvertising()
-      manager?.removeAllServices()
-      for id in clients.keys { hub_ble(id.uuidString, 0, nil) }
-      clients.removeAll()
-      queues.removeAll()
-      status = "蓝牙已关闭"
-    } else if let manager {
-      peripheralManagerDidUpdateState(manager)
-    } else {
-      manager = CBPeripheralManager(delegate: self, queue: .main)
-    }
-  }
-  func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-    guard active else { return }
-    guard peripheral.state == .poweredOn else {
-      status = "请开启蓝牙并允许访问"
-      for id in clients.keys { hub_ble(id.uuidString, 0, nil) }
-      clients.removeAll()
-      queues.removeAll()
-      return
-    }
-    let hid = CBMutableService(type: CBUUID(string: "1812"), primary: true)
-    var size: Int32 = 0
-    let data = Data(bytes: hub_descriptor(&size)!, count: Int(size))
-    func fixed(_ id: String, _ value: Data) -> CBMutableCharacteristic {
-      CBMutableCharacteristic(
-        type: CBUUID(string: id), properties: .read, value: value, permissions: .readable)
-    }
-    reports = (1...3).map { id in
-      let report = CBMutableCharacteristic(
-        type: CBUUID(string: "2A4D"), properties: [.read, .notifyEncryptionRequired], value: nil,
-        permissions: .readEncryptionRequired)
-      report.descriptors = [
-        CBMutableDescriptor(type: CBUUID(string: "2908"), value: Data([UInt8(id), 1]))
-      ]
-      return report
-    }
-    let control = CBMutableCharacteristic(
-      type: CBUUID(string: "2A4C"), properties: .writeWithoutResponse, value: nil,
-      permissions: .writeEncryptionRequired)
-    hid.characteristics =
-      [fixed("2A4A", Data([17, 1, 0, 3])), fixed("2A4B", data), control] + reports
-    peripheral.add(hid)
-  }
-  func peripheralManager(
-    _ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?
-  ) {
-    if let error {
-      status = error.localizedDescription
-      return
-    }
-    if active {
-      peripheral.startAdvertising([
-        CBAdvertisementDataLocalNameKey: "PtrRelay",
-        CBAdvertisementDataServiceUUIDsKey: [service.uuid],
-      ])
-    }
-  }
-  func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
-    status = error?.localizedDescription ?? "正在广播 · 在 Android 或 iOS 蓝牙设置中配对 PtrRelay"
-  }
-  func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
-    guard active, let index = reports.firstIndex(where: { $0 === request.characteristic }) else {
-      peripheral.respond(to: request, withResult: .requestNotSupported)
-      return
-    }
-    // The report reference identifies the report, so omit its ID byte.
-    let neutral = ReportQueue.neutral(index)
-    guard request.offset <= neutral.count else {
-      peripheral.respond(to: request, withResult: .invalidOffset)
-      return
-    }
-    request.value = neutral.dropFirst(request.offset)
-    peripheral.respond(to: request, withResult: .success)
-  }
-  func peripheralManager(
-    _ peripheral: CBPeripheralManager, central: CBCentral,
-    didSubscribeTo characteristic: CBCharacteristic
-  ) {
-    guard active, reports.contains(where: { $0 === characteristic }) else { return }
-    clients[central.identifier] = central
-    hub_ble(central.identifier.uuidString, 1) { name, bytes, n in
-      guard let name, let bytes, n > 1,
-        let key = UUID(uuidString: String(String(cString: name).dropFirst(4)))
-      else { return }
-      let radio = Radio.shared
-      let index = Int(bytes[0]) - 1
-      guard let client = radio.clients[key], radio.reports.indices.contains(index),
-        radio.reports[index].subscribedCentrals?.contains(client) == true else { return }
-      let report = ReportQueue.Report(index: index, bytes: Data(bytes: bytes + 1, count: Int(n - 1)))
-      if radio.queues[key] == nil && radio.transmit(report, to: client) { return }
-      radio.queues[key, default: ReportQueue()].append(report)
-    }
-  }
-  private func transmit(_ report: ReportQueue.Report, to client: CBCentral) -> Bool {
-    let characteristic = reports[report.index]
-    guard characteristic.subscribedCentrals?.contains(client) == true else { return true }
-    return manager?.updateValue(report.bytes, for: characteristic, onSubscribedCentrals: [client]) == true
-  }
-  func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
-    for key in Array(queues.keys) {
-      guard let client = clients[key], var queue = queues.removeValue(forKey: key) else { continue }
-      queue.drain { transmit($0, to: client) }
-      if !queue.pending.isEmpty { queues[key] = queue }
-    }
-  }
-  func peripheralManager(
-    _ peripheral: CBPeripheralManager, central: CBCentral,
-    didUnsubscribeFrom characteristic: CBCharacteristic
-  ) {
-    guard let index = reports.firstIndex(where: { $0 === characteristic }) else { return }
-    queues[central.identifier]?.discard(index)
-    if queues[central.identifier]?.pending.isEmpty == true { queues[central.identifier] = nil }
-    if reports.contains(where: { $0.subscribedCentrals?.contains(central) == true }) { return }
-    queues.removeValue(forKey: central.identifier)
-    clients.removeValue(forKey: central.identifier)
-    hub_ble(central.identifier.uuidString, 0, nil)
-  }
-}
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
   let id: String, name: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
@@ -207,6 +77,7 @@ final class Model: ObservableObject {
     }
     engineStatus = input.label
     hub_start(1)
+    if pref("mode") == "Bluetooth" && hub_running() != 0 { Radio.shared.enable(true) }
   }
   func stop(_ reason: String = "") {
     input.stop(reason)
@@ -217,7 +88,6 @@ final class Model: ObservableObject {
     live = false
   }
   @Published var log = ""
-  @Published var radio = ""
   private var timer: Timer?
   private var nextRefresh: TimeInterval = 0
   private var inputActivity: NSObjectProtocol?
@@ -285,7 +155,7 @@ final class Model: ObservableObject {
     }
     let current = String(cString: hub_log())
     if log != current { log = current }
-    if radio != Radio.shared.status { radio = Radio.shared.status }
+    Radio.shared.update()
   }
 }
 struct Detail: View {
@@ -468,7 +338,7 @@ struct Dashboard: View {
   @State private var selection: Int? = 0
   @State private var detail: Device?
   @State private var mode = pref("mode")
-  @State private var advertising = false
+  @ObservedObject private var radio = Radio.shared
   @State private var host = pref("host")
   @State private var port = pref("port")
   @State private var name = pref("name")
@@ -492,7 +362,6 @@ struct Dashboard: View {
               Button("刷新") { hub_refresh() }
               Button(model.live ? "停止服务" : "启动服务") {
                 if model.live {
-                  advertising = false
                   model.stop()
                 } else if !AXIsProcessTrusted() && pref("host").isEmpty {
                   _ = AXIsProcessTrustedWithOptions(
@@ -525,7 +394,7 @@ struct Dashboard: View {
                 Arrangement(canvasHeight: max(300, panel.size.height - 310), model: model)
                 Text("⌃⌥ Esc 紧急停止 · ⌃⌥ Home 返回本机 · ⌃⌥ 1–4 切换设备").font(.callout)
               }
-              if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置开启蓝牙。") }
+              if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置配对蓝牙键鼠。") }
               ForEach(model.devices) { device in
                 Divider()
                 HStack {
@@ -562,7 +431,7 @@ struct Dashboard: View {
           }.padding(28)
         }
       }
-    }.onReceive(model.$live) { if !$0 { advertising = false } }
+    }
     .frame(minWidth: 850, minHeight: 610).tint(.teal).sheet(item: $detail) { Detail(model: model, device: $0) }
   }
   @State private var autoStart = pref("autostart") == "1"
@@ -570,20 +439,42 @@ struct Dashboard: View {
   @State private var invert = pref("invert") == "1"
   var settings: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Toggle("广播蓝牙键鼠", isOn: Binding(get: { advertising }, set: {
-        advertising = $0
-        Radio.shared.enable($0)
-      })).disabled(!model.live)
-      Text(model.radio)
-      if advertising {
-        Text("蓝牙 HID 仅传键鼠，Android 兼容性待验证。iPhone 指针需开启辅助触控。同一设备请暂停 ADB 输入，避免重复。")
-          .font(.caption).foregroundStyle(.secondary)
+      GroupBox {
+        VStack(alignment: .leading, spacing: 10) {
+          Toggle("蓝牙键鼠", isOn: Binding(get: { radio.active }, set: { radio.enable($0) }))
+            .toggleStyle(.switch)
+          Text(radio.status).font(.callout)
+          if radio.available {
+            HStack {
+              if radio.pending {
+                Button("允许此设备") { radio.approve() }.buttonStyle(.borderedProminent)
+              }
+              if radio.connected {
+                Button("断开蓝牙") { radio.disconnect() }
+              } else {
+                Button("配对新设备") { radio.pair() }
+                Menu("连接已配对设备") {
+                  let devices = radio.paired
+                  if devices.isEmpty { Text("尚未发现已配对的手机或平板") }
+                  ForEach(devices, id: \.addressString) { device in
+                    Button(device.name ?? "蓝牙设备") { radio.connect(device) }
+                  }
+                }.fixedSize()
+              }
+            }
+          }
+          Text("在平板或手机的蓝牙设置中选择这台 Mac，核对配对码。iPhone 指针需开启辅助触控。蓝牙仅传键鼠。")
+            .font(.caption).foregroundStyle(.secondary)
+          if radio.active && mode != "Bluetooth" {
+            Text("同一台设备请暂停 ADB 键鼠，或停止服务后选择仅蓝牙并保存。").font(.caption)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
       }
-      Divider()
-      Picker("Android", selection: $mode) {
-        Text("UHID · 需要 ADB").tag("UHID")
-        Text("AOA · 仅 USB").tag("AOA")
-      }.pickerStyle(.segmented)
+      Picker("连接方式", selection: $mode) {
+        Text("UHID · ADB").tag("UHID")
+        Text("AOA · USB").tag("AOA")
+        Text("仅蓝牙").tag("Bluetooth")
+      }.pickerStyle(.segmented).disabled(model.live)
       Text("地址留空使用 Mac 原生输入。修改连接参数前请先停止服务。")
       Group {
         TextField("外部服务器 IPv4", text: $host)
