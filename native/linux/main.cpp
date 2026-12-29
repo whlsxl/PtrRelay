@@ -1,14 +1,18 @@
-#include "hub.h"
+#include "board.hpp"
 #include <cstdlib>
 #include <filesystem>
 #include <gtk/gtk.h>
+#ifdef GDK_WINDOWING_X11
+#include <gdk/x11/gdkx.h>
+#endif
 #include <map>
 #include <string>
 namespace {
 using std::string;
 GtkWidget *window, *toggle, *canvas, *clients, *logView, *notice, *editor,
     *details, *settings, *mode, *paste;
-GtkWidget *slots[4], *items[4], *speed, *width, *height, *enable;
+GtkWidget *drawing, *placement, *direction[4], *items[4], *speed, *width,
+    *height, *enable;
 std::map<string, GtkWidget *> fields, checks;
 const char *labels[] = {"左", "右", "上", "下"};
 string selected, lastLog;
@@ -51,11 +55,71 @@ GtkWidget *field(GtkWidget *b, const char *t, const char *v) {
 const char *value(GtkWidget *w) {
   return gtk_editable_get_text(GTK_EDITABLE(w));
 }
-int occupant(int edge) {
-  for (int i = 0; i < hub_count(); i++)
-    if (hub_edge(i) == edge)
-      return i;
-  return -1;
+uch::layout::Board board;
+int hostW = 0, hostH = 0;
+void displaySize() {
+  auto display = gtk_widget_get_display(window);
+  GdkMonitor *monitor = nullptr;
+#ifdef GDK_WINDOWING_X11
+  if (GDK_IS_X11_DISPLAY(display))
+    monitor = gdk_x11_display_get_primary_monitor(display);
+#endif
+  auto first =
+      monitor ? nullptr
+              : g_list_model_get_item(gdk_display_get_monitors(display), 0);
+  if (first)
+    monitor = GDK_MONITOR(first);
+  if (!monitor)
+    return;
+  GdkRectangle geometry{};
+  gdk_monitor_get_geometry(monitor, &geometry);
+  if (first)
+    g_object_unref(first);
+  if (hostW != geometry.width || hostH != geometry.height) {
+    board.cancel();
+    hostW = geometry.width;
+    hostH = geometry.height;
+    hub_display(hostW, hostH);
+  }
+}
+void paint(GtkDrawingArea *, cairo_t *cr, int w, int h, gpointer) {
+  board.fit(w, h, hostW, hostH);
+  cairo_set_source_rgba(cr, 0.45, 0.50, 0.60, 0.12);
+  cairo_paint(cr);
+  for (int layer = 0; layer <= 1; ++layer)
+    for (auto &tile : board.tiles) {
+      bool moving = board.dragging() && tile.row == board.dragRow;
+      if (moving != (layer == 1))
+        continue;
+      auto t = board.preview(tile);
+      cairo_save(cr);
+      cairo_rectangle(cr, t.x, t.y, t.width, t.height);
+      cairo_clip(cr);
+      if (t.row < 0)
+        cairo_set_source_rgb(cr, 0.05, 0.45, 0.47);
+      else if (t.id == selected)
+        cairo_set_source_rgb(cr, 0.16, 0.31, 0.69);
+      else
+        cairo_set_source_rgb(cr, 0.33, 0.36, 0.65);
+      cairo_paint(cr);
+      auto caption = t.row < 0
+                         ? std::to_string(hostW) + " × " + std::to_string(hostH)
+                         : "#" + std::to_string(t.number);
+      auto layout = gtk_widget_create_pango_layout(drawing, caption.c_str());
+      int tw, th;
+      pango_layout_get_pixel_size(layout, &tw, &th);
+      cairo_move_to(cr, t.x + (t.width - tw) / 2, t.y + (t.height - th) / 2);
+      cairo_set_source_rgb(cr, 1, 1, 1);
+      pango_cairo_show_layout(cr, layout);
+      g_object_unref(layout);
+      cairo_restore(cr);
+    }
+}
+void moveResult(bool ok) {
+  gtk_label_set_text(GTK_LABEL(placement),
+                     ok ? "拖动屏幕靠边 · 相对鼠标模式下落点近似"
+                        : "设备不可用、位置重叠或接缝太短，请重新排列。");
+  gtk_widget_queue_draw(drawing);
 }
 void selectDevice(int row) {
   if (row < 0)
@@ -74,17 +138,30 @@ void refresh() {
   gtk_button_set_label(GTK_BUTTON(toggle),
                        hub_running() ? "停止服务" : "启动服务");
   gtk_widget_set_sensitive(settings, !hub_running());
-  gtk_widget_set_visible(canvas, !*hub_get("host"));
+  bool local = !*hub_get("host");
+  gtk_widget_set_visible(canvas, local);
+  if (local) {
+    displaySize();
+    static bool previousValid = true;
+    bool valid = hub_layout_valid();
+    if (!valid)
+      gtk_label_set_text(GTK_LABEL(placement),
+                         "位置冲突，边缘切换暂停。请还原排列或调整尺寸。");
+    else if (!previousValid)
+      moveResult(true);
+    previousValid = valid;
+    gtk_widget_queue_draw(drawing);
+  }
   for (int i = 0; i < 4; i++) {
-    auto r = occupant(i);
-    string t = r < 0 ? string(labels[i]) + "侧空位"
-                     : string(hub_id(r)) + "\n" + hub_status(r);
-    gtk_button_set_label(GTK_BUTTON(slots[i]), t.c_str());
+    gtk_widget_set_visible(direction[i], local);
+    gtk_widget_set_sensitive(direction[i],
+                             hub_online(current()) && hub_enabled(current()));
     gtk_widget_set_visible(items[i], i < hub_count());
     if (i < hub_count())
-      gtk_button_set_label(
-          GTK_BUTTON(items[i]),
-          (string(hub_id(i)) + "  ·  " + hub_status(i)).c_str());
+      gtk_button_set_label(GTK_BUTTON(items[i]),
+                           ("#" + std::to_string(hub_edge(i) + 1) + "  " +
+                            hub_id(i) + "  ·  " + hub_status(i))
+                               .c_str());
   }
   auto r = current();
   gtk_widget_set_visible(details, r >= 0);
@@ -144,50 +221,59 @@ void activate(GtkApplication *app, gpointer) {
   gtk_widget_set_margin_bottom(root, 22);
   notice = append(root, gtk_label_new(""));
   gtk_label_set_wrap(GTK_LABEL(notice), true);
-  canvas = append(root, gtk_grid_new());
-  auto grid = GTK_GRID(canvas);
-  gtk_grid_set_column_spacing(grid, 10);
-  gtk_grid_set_row_spacing(grid, 10);
-  gtk_widget_set_halign(canvas, GTK_ALIGN_CENTER);
-  gtk_grid_attach(grid, gtk_label_new("这台电脑"), 1, 1, 1, 1);
-  int xs[] = {0, 2, 1, 1}, ys[] = {1, 1, 0, 2};
+  canvas = box(root);
+  auto toolbar = box(canvas, true);
+  placement =
+      append(toolbar, gtk_label_new("拖动屏幕靠边 · 相对鼠标模式下落点近似"));
+  gtk_widget_set_hexpand(placement, true);
+  gtk_widget_set_halign(placement, GTK_ALIGN_START);
+  button(toolbar, "还原排列", [] {
+    board.cancel();
+    hub_reset_layout();
+    moveResult(true);
+  });
+  drawing = append(canvas, gtk_drawing_area_new());
+  gtk_widget_set_size_request(drawing, 650, 280);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(drawing), paint, nullptr,
+                                 nullptr);
+  auto drag = gtk_gesture_drag_new();
+  g_signal_connect(
+      drag, "drag-begin",
+      G_CALLBACK(+[](GtkGestureDrag *, double x, double y, gpointer) {
+        int r = board.begin(x, y);
+        if (r >= 0 && r != current())
+          selectDevice(r);
+        gtk_widget_queue_draw(drawing);
+      }),
+      nullptr);
+  g_signal_connect(
+      drag, "drag-update",
+      G_CALLBACK(+[](GtkGestureDrag *, double x, double y, gpointer) {
+        if (!board.dragging())
+          return;
+        board.dx = x;
+        board.dy = y;
+        gtk_widget_queue_draw(drawing);
+      }),
+      nullptr);
+  g_signal_connect(
+      drag, "drag-end",
+      G_CALLBACK(+[](GtkGestureDrag *, double x, double y, gpointer) {
+        if (board.dragging())
+          moveResult(board.finish(x, y));
+      }),
+      nullptr);
+  g_signal_connect(drag, "cancel",
+                   G_CALLBACK(+[](GtkGesture *, GdkEventSequence *, gpointer) {
+                     board.cancel();
+                     gtk_widget_queue_draw(drawing);
+                   }),
+                   nullptr);
+  gtk_widget_add_controller(drawing, GTK_EVENT_CONTROLLER(drag));
+  label(canvas,
+        "Ctrl + Alt + Home 返回本机　　Ctrl + Alt + 1–4 按设备编号切换");
   clients = box(root);
   for (int i = 0; i < 4; i++) {
-    slots[i] = gtk_button_new();
-    gtk_widget_set_size_request(slots[i], 205, 84);
-    gtk_grid_attach(grid, slots[i], xs[i], ys[i], 1, 1);
-    g_signal_connect(slots[i], "clicked",
-                     G_CALLBACK(+[](GtkButton *, gpointer data) {
-                       selectDevice(occupant(GPOINTER_TO_INT(data)));
-                       refresh();
-                     }),
-                     GINT_TO_POINTER(i));
-    auto drag = gtk_drag_source_new();
-    gtk_drag_source_set_actions(drag, GDK_ACTION_MOVE);
-    g_signal_connect(drag, "prepare",
-                     G_CALLBACK(+[](GtkDragSource *, double, double,
-                                    gpointer data) -> GdkContentProvider * {
-                       auto r = occupant(GPOINTER_TO_INT(data));
-                       return r < 0 ? nullptr
-                                    : gdk_content_provider_new_typed(
-                                          G_TYPE_STRING, hub_id(r));
-                     }),
-                     GINT_TO_POINTER(i));
-    gtk_widget_add_controller(slots[i], GTK_EVENT_CONTROLLER(drag));
-    auto drop = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
-    g_signal_connect(drop, "drop",
-                     G_CALLBACK(+[](GtkDropTarget *, const GValue *v, double,
-                                    double, gpointer data) -> gboolean {
-                       for (int r = 0; r < hub_count(); r++)
-                         if (string(hub_id(r)) == g_value_get_string(v)) {
-                           hub_place(r, GPOINTER_TO_INT(data));
-                           refresh();
-                           return true;
-                         }
-                       return false;
-                     }),
-                     GINT_TO_POINTER(i));
-    gtk_widget_add_controller(slots[i], GTK_EVENT_CONTROLLER(drop));
     items[i] = append(clients, gtk_button_new());
     g_signal_connect(items[i], "clicked",
                      G_CALLBACK(+[](GtkButton *, gpointer data) {
@@ -196,8 +282,7 @@ void activate(GtkApplication *app, gpointer) {
                      }),
                      GINT_TO_POINTER(i));
   }
-  label(root,
-        "Ctrl + Alt + Home   返回本机      1 / 2 / 3 / 4   左 / 右 / 上 / 下");
+
   details = append(root, gtk_frame_new("设备"));
   auto panel = box(nullptr);
   gtk_frame_set_child(GTK_FRAME(details), panel);
@@ -208,9 +293,10 @@ void activate(GtkApplication *app, gpointer) {
   });
   button(actions, "立即重试", [] { hub_enable(current(), 1); });
   for (int i = 0; i < 4; i++) {
-    auto b = append(actions, gtk_button_new_with_label(labels[i]));
+    auto b = direction[i] =
+        append(actions, gtk_button_new_with_label(labels[i]));
     g_signal_connect(b, "clicked", G_CALLBACK(+[](GtkButton *, gpointer data) {
-                       hub_place(current(), GPOINTER_TO_INT(data));
+                       moveResult(hub_center(current(), GPOINTER_TO_INT(data)));
                      }),
                      GINT_TO_POINTER(i));
   }
@@ -297,8 +383,8 @@ int main(int argc, char **argv) {
   auto dir = std::filesystem::canonical("/proc/self/exe").parent_path();
   hub_init(dir.c_str(),
            (string(g_get_user_config_dir()) + "/PtrRelay").c_str());
-  auto app =
-      gtk_application_new("io.github.whlsxl.ptrrelay", G_APPLICATION_FLAGS_NONE);
+  auto app = gtk_application_new("io.github.whlsxl.ptrrelay",
+                                 G_APPLICATION_FLAGS_NONE);
   g_signal_connect(app, "activate", G_CALLBACK(activate), nullptr);
   int status = g_application_run(G_APPLICATION(app), argc, argv);
   hub_shutdown();

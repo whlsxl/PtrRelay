@@ -1,6 +1,5 @@
 """Exercise the compiled hub with a fake ADB CLI and two loopback peers."""
 import ctypes as c
-import os
 import socket
 import struct
 import sys
@@ -9,6 +8,8 @@ import time
 from pathlib import Path
 
 hub = c.CDLL(sys.argv[1])
+if not hub.hub_test_adb_only():
+    raise RuntimeError("Use test.sh to build the isolated test library")
 hub.hub_log.restype = c.c_char_p
 hub.hub_id.restype = c.c_char_p
 hub.hub_status.restype = c.c_char_p
@@ -56,7 +57,6 @@ case "$1" in
 esac
 """)
     adb.chmod(0o700)
-    os.environ["PATH"] = root + os.pathsep + os.environ["PATH"]
     server.bind(("127.0.0.1", 0))
     server.listen()
     server.setblocking(False)
@@ -124,4 +124,16 @@ esac
     hub.hub_ble(b"screen", 0, None)
     wait_for(lambda: "right(10,84)" not in conf.read_text())
     hub.hub_shutdown()
-    print("PASS: ADB discovery, Synergy handshake, HID, Unicode, reconnect, pause")
+    # Re-open the same settings with a fresh process, in a different discovery order.
+    import subprocess
+    subprocess.run([sys.executable, "-c", """
+import ctypes as c, sys
+hub = c.CDLL(sys.argv[1])
+root = sys.argv[2].encode()
+hub.hub_init(root, root)
+hub.hub_display(1920, 1080)
+hub.hub_ble(b"screen", 1, None)
+assert hub.hub_side(0) == 1 and hub.hub_offset(0) == 108
+hub.hub_shutdown()
+""", sys.argv[1], root], check=True)
+    print("PASS: ADB, handshake, HID, Unicode, reconnect, pause, routing and layout restore")

@@ -20,6 +20,7 @@ const char *hub_status(int row);
 int hub_edge(int row);
 int hub_enabled(int row);
 int hub_ready(int row);
+int hub_online(int row);
 int hub_width(int row);
 int hub_height(int row);
 double hub_speed(int row);
@@ -29,6 +30,9 @@ int hub_layout_valid(void);
 int hub_side(int row);
 int hub_offset(int row);
 int hub_dock(int row, int side, int offset);
+// Drop center in logical units, relative to the host top-left.
+int hub_drop(int row, double centerX, double centerY);
+int hub_center(int row, int side);
 void hub_reset_layout(void);
 void hub_place(int row, int edge);
 void hub_enable(int row, int enabled);

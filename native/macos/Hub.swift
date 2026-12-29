@@ -111,7 +111,7 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
 }
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
-  let id: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool
+  let id: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
   let side: Int32, offset: CGFloat, width: CGFloat, height: CGFloat
   init(_ i: Int32) {
     side = hub_side(i)
@@ -123,6 +123,7 @@ struct Device: Identifiable, Equatable {
     edge = hub_edge(i)
     state = String(cString: hub_status(i))
     enabled = hub_enabled(i) != 0
+    online = hub_online(i) != 0
     ready = hub_ready(i) != 0
   }
 }
@@ -243,21 +244,13 @@ struct Arrangement: View {
   private func drop(_ d: Device, _ point: CGPoint) {
     defer { dragging = ""; delta = .zero }
     guard String(cString: hub_id(d.row)) == d.id else { return }
-    let screen = model.primary
-    let distances = [abs(point.x + d.width/2), abs(point.x - screen.width - d.width/2),
-                     abs(point.y + d.height/2), abs(point.y - screen.height - d.height/2)]
-    let side = distances.indices.min { distances[$0] < distances[$1] }!
-    let start = side < 2 ? point.y - d.height/2 : point.x - d.width/2
-    let end = side < 2 ? screen.height : screen.width
-    let length = side < 2 ? d.height : d.width
-    let offset = Int32(min(end - 1, max(1 - length, start.rounded())))
-    message = hub_dock(d.row, Int32(side), offset) == 1
+    message = hub_drop(d.row, point.x, point.y) == 1
       ? "已保存，正在重新连接输入服务。" : "位置重叠或接缝太短，请换个位置。"
   }
 
   var body: some View {
     let screen = model.primary
-    let devices = model.devices.filter { $0.ready && $0.enabled }
+    let devices = model.devices.filter { $0.online && $0.enabled }
     let extent = devices.reduce(CGRect(origin: .zero, size: screen)) { $0.union(rect($1)) }
     VStack(alignment: .leading, spacing: 10) {
       HStack {
@@ -374,7 +367,16 @@ struct Dashboard: View {
                   Text(device.state).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("#\(device.edge + 1) · \(labels[Int(device.side)])侧").foregroundStyle(.secondary)
+                if host.isEmpty {
+                  Menu("#\(device.edge + 1) · \(labels[Int(device.side)])侧") {
+                    ForEach(0..<4, id: \.self) { side in
+                      Button(labels[side] + "侧居中") {
+                        guard String(cString: hub_id(device.row)) == device.id else { return }
+                        status = hub_center(device.row, Int32(side)) == 1 ? "" : "位置冲突，请换个位置。"
+                      }
+                    }
+                  }.frame(width: 102).disabled(!device.online || !device.enabled)
+                }
                 Button("详情") { detail = device }
                 if !device.ready && device.enabled { Button("重试") { hub_enable(device.row, 1) } }
                 Toggle(

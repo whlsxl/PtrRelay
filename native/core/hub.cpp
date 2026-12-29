@@ -503,7 +503,8 @@ string routing() {
   const char *dirNames[] = {"left", "right", "up", "down"};
   auto segments = layout::links(hostWidth, hostHeight, docks());
   if (hostWidth && !segments)
-    return ""; // Invalid after a display change: keep shortcuts but disable seams.
+    return ""; // Invalid after a display change: keep shortcuts but disable
+               // seams.
   if (!hostWidth) {
     for (int i = 0; i < 4; ++i)
       f << "    " << dirNames[i] << " = " << edges[i] << "\n";
@@ -578,6 +579,9 @@ Device *at(int row) {
                                                   : nullptr;
 }
 } // namespace
+#ifdef PTRRELAY_TEST_ADB
+extern "C" int hub_test_adb_only() { return 1; }
+#endif
 void hub_init(const char *resources, const char *settings) {
 #ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
@@ -590,7 +594,10 @@ void hub_init(const char *resources, const char *settings) {
   string k, v;
   while (in >> std::quoted(k) >> std::quoted(v))
     prefs[k] = v;
-#ifdef __APPLE__
+#ifdef PTRRELAY_TEST_ADB
+  // Never discover or execute a real ADB binary in loopback tests.
+  adb = base + "/adb";
+#elif defined(__APPLE__)
   for (auto path : {"/opt/homebrew/bin/adb", "/usr/local/bin/adb"})
     if (fs::exists(path))
       adb = path;
@@ -705,6 +712,7 @@ int hub_count() { return int(devices.size()); }
 const char *hub_id(int r) { return at(r) ? at(r)->id.c_str() : ""; }
 int hub_edge(int r) { return at(r) ? at(r)->edge : -1; }
 int hub_enabled(int r) { return at(r) && at(r)->enabled; }
+int hub_online(int r) { return at(r) && at(r)->online; }
 int hub_ready(int r) { return at(r) && at(r)->ready; }
 const char *hub_status(int r) {
   auto d = at(r);
@@ -748,8 +756,8 @@ int hub_offset(int r) {
 }
 int hub_dock(int r, int side, int offset) {
   auto d = at(r);
-  if (!d || !d->online || !d->enabled || !hostWidth || side < 0 || side > 3 ||
-      offset < -32767 || offset > 32767)
+  if (!d || !d->online || !d->enabled || !hostWidth || !prefs["host"].empty() ||
+      side < 0 || side > 3 || offset < -32767 || offset > 32767)
     return 0;
   auto positions = docks();
   positions[r].side = side;
@@ -760,6 +768,28 @@ int hub_dock(int r, int side, int offset) {
   d->offset = offset;
   d->save();
   return 1;
+}
+int hub_center(int r, int side) {
+  auto d = at(r);
+  if (!d || side < 0 || side > 3)
+    return 0;
+  int gap = side < 2 ? hostHeight - d->height : hostWidth - d->width;
+  return hub_dock(r, side, gap / 2);
+}
+int hub_drop(int r, double x, double y) {
+  auto d = at(r);
+  if (!d || !hostWidth || !std::isfinite(x) || !std::isfinite(y))
+    return 0;
+  double hw = d->width / 2., hh = d->height / 2.;
+  double gaps[] = {std::abs(x + hw), std::abs(x - hostWidth - hw),
+                   std::abs(y + hh), std::abs(y - hostHeight - hh)};
+  int side = int(std::min_element(gaps, gaps + 4) - gaps);
+  double start = side < 2 ? y - hh : x - hw;
+  int length = side < 2 ? d->height : d->width;
+  int span = side < 2 ? hostHeight : hostWidth;
+  if (start <= -length || start >= span)
+    return 0;
+  return hub_dock(r, side, int(std::round(start)));
 }
 void hub_reset_layout() {
   for (auto &d : devices) {

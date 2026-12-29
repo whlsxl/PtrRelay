@@ -1,4 +1,4 @@
-#include "hub.h"
+#include "board.hpp"
 #include "layout.hpp"
 #include "protocol.hpp"
 #include <chrono>
@@ -29,13 +29,15 @@ int main() {
     CHECK(!cross(screens, 0, Side::Top, 2200));
     screens[2].active = false;
     CHECK(!cross(screens, 0, Side::Right, 1200));
-    auto ranges = links(1920, 1080, {{1, 120, 432, 480, true},
-                                     {1, 600, 1280, 720, true}});
+    auto ranges = links(1920, 1080,
+                        {{1, 120, 432, 480, true}, {1, 600, 1280, 720, true}});
     CHECK(ranges && ranges->at(0).start == 11 && ranges->at(0).end == 56);
     CHECK(ranges->at(1).start == 56 && ranges->at(1).targetEnd == 67);
-    CHECK(!links(1920, 1080, {{1, 120, 432, 480, true}, {1, 599, 1280, 720, true}}));
+    CHECK(!links(1920, 1080,
+                 {{1, 120, 432, 480, true}, {1, 599, 1280, 720, true}}));
     CHECK(!links(1920, 1080, {{1, 1080, 432, 480, true}}));
-    CHECK(!links(1920, 1080, {{1, -120, 432, 480, true}, {2, 1820, 500, 400, true}}));
+    CHECK(!links(1920, 1080,
+                 {{1, -120, 432, 480, true}, {2, 1820, 500, 400, true}}));
     screens[1].sx = 0;
     CHECK(!cross(screens, 0, Side::Right, 640));
   }
@@ -89,6 +91,42 @@ int main() {
   CHECK(hub_side(1) == 1 && hub_offset(1) == 300);
   CHECK(!hub_dock(1, 1, 1080));
   CHECK(hub_offset(1) == 300);
+  CHECK(hub_center(1, 0));
+  CHECK(hub_offset(1) == 140);
+  CHECK(!hub_drop(1, NAN, 0));
+  CHECK(!hub_drop(-1, 100, 100));
+  CHECK(!hub_drop(0, 2020, -150));
+  CHECK(hub_drop(0, 2020, 130));
+  CHECK(hub_side(0) == 1 && hub_offset(0) == -20);
+  CHECK(hub_drop(0, 960, -150));
+  CHECK(hub_side(0) == 2 && hub_offset(0) == 860);
+  for (double canvasW : {480., 980., 1440.}) {
+    layout::Board board;
+    board.fit(canvasW, 320, 1920, 1080);
+    CHECK(board.tiles.size() == 3 && board.scale > 0);
+    const auto host = board.tiles[0];
+    auto t = board.tiles[1];
+    CHECK(board.begin(host.x + 1, host.y + 1) == -1);
+    CHECK(board.begin(t.x + 1, t.y + 1) == 0);
+    CHECK(board.finish(1, 1) && hub_offset(0) == 860);
+    CHECK(board.begin(t.x + 1, t.y + 1) == 0);
+    double k = board.scale;
+    board.fit(200, 200, 1920, 1080);
+    CHECK(board.scale == k);
+    board.dx = (300 - 860) * k;
+    board.dy = (1080 + 300) * k;
+    CHECK(std::abs(board.preview(t).y - (host.y + host.height)) < .001);
+    CHECK(board.finish(board.dx, board.dy));
+    CHECK(hub_side(0) == 3 && hub_offset(0) == 300);
+    CHECK(!board.dragging());
+    CHECK(hub_drop(0, 960, -150));
+    CHECK(board.begin(t.x + 1, t.y + 1) == 0);
+    hub_enable(0, 0);
+    CHECK(!board.finish(0, 20));
+    hub_enable(0, 1);
+    hub_ble("A", 1, nullptr);
+    CHECK(hub_side(0) == 2 && hub_offset(0) == 860);
+  }
   hub_reset_layout();
   CHECK(hub_side(1) == hub_edge(1));
   hub_enable(1, 0);

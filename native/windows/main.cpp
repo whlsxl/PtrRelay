@@ -1,10 +1,11 @@
-#include "hub.h"
+#include "board.hpp"
 #include <windows.h>
 
 #include <commctrl.h>
 #include <filesystem>
 #include <map>
 #include <string>
+#include <windowsx.h>
 #pragma comment(                                                               \
     linker,                                                                    \
     "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -85,11 +86,14 @@ int current() {
       return i;
   return -1;
 }
-int occupant(int edge) {
-  for (int i = 0; i < hub_count(); i++)
-    if (hub_edge(i) == edge)
-      return i;
-  return -1;
+uch::layout::Board board;
+int hostW, hostH;
+void displaySize() {
+  // This Win32 application uses Windows' 96-DPI logical coordinate space.
+  hostW = GetSystemMetrics(SM_CXSCREEN);
+  hostH = GetSystemMetrics(SM_CYSCREEN);
+  board.cancel();
+  hub_display(hostW, hostH);
 }
 void choose(int r) {
   if (r < 0)
@@ -110,43 +114,116 @@ void refresh() {
     EnableWindow(controls[i], !live);
   set(3, radio_state());
   set(4, wide(hub_log()));
-  for (int e = 0; e < 4; e++) {
-    int i = occupant(e);
-    set(20 + e, i < 0 ? wstring(names[e]) + L"侧空位"
-                      : wide(hub_id(i)) + L"\n" + wide(hub_status(i)));
+  bool local = !*hub_get("host");
+  ShowWindow(controls[20], local ? SW_SHOW : SW_HIDE);
+  ShowWindow(controls[21], local ? SW_SHOW : SW_HIDE);
+  if (local)
+    InvalidateRect(controls[20], nullptr, FALSE);
+  set(104, !local ? L"外部服务管理屏幕排列与快捷键"
+           : !hub_layout_valid()
+               ? L"布局冲突，边缘切换已暂停。请还原排列或调整尺寸。"
+               : L"拖动屏幕靠边 · 落点近似 · Ctrl + Alt + Home 返回，1–4 切换");
+  for (int e = 0; e < 4; ++e) {
     ShowWindow(controls[30 + e], e < hub_count() ? SW_SHOW : SW_HIDE);
     if (e < hub_count())
-      set(30 + e, wide(hub_id(e)) + L"     ·     " + wide(hub_status(e)));
+      set(30 + e, L"#" + to_wstring(hub_edge(e) + 1) + L"  " + wide(hub_id(e)) +
+                      L"  ·  " + wide(hub_status(e)));
   }
   int r = current();
   set(50, r < 0 ? L"选择设备查看属性" : wide(selected));
   for (int i : {51, 52, 53, 54, 55, 56, 57, 58, 60, 61, 62, 63})
     EnableWindow(controls[i], r >= 0);
+  for (int i = 60; i <= 63; ++i)
+    EnableWindow(controls[i],
+                 local && r >= 0 && hub_online(r) && hub_enabled(r));
   set(54, hub_enabled(r) ? L"暂停" : L"恢复");
   bool paste = r >= 0 && selected.rfind("ADB ", 0) == 0;
   for (int i : {56, 57, 59})
     ShowWindow(controls[i], paste ? SW_SHOW : SW_HIDE);
   EnableWindow(controls[57], paste && hub_ready(r));
 }
+void placementError() {
+  MessageBox(root, L"设备不可用、位置重叠或接缝太短。请重新排列。", L"无法移动",
+             MB_OK);
+}
+void paintBoard(HWND h) {
+  PAINTSTRUCT ps;
+  HDC screen = BeginPaint(h, &ps);
+  RECT area;
+  GetClientRect(h, &area);
+  HDC dc = CreateCompatibleDC(screen);
+  HBITMAP buffer = CreateCompatibleBitmap(screen, area.right, area.bottom);
+  auto oldBitmap = SelectObject(dc, buffer);
+  auto oldFont = SelectObject(dc, font);
+  auto oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+  auto oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+  SetDCBrushColor(dc, RGB(237, 241, 246));
+  FillRect(dc, &area, (HBRUSH)GetStockObject(DC_BRUSH));
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, RGB(255, 255, 255));
+  board.fit(area.right, area.bottom, hostW, hostH);
+  for (int layer = 0; layer <= 1; ++layer)
+    for (auto &tile : board.tiles) {
+      bool moving = board.dragging() && tile.row == board.dragRow;
+      if (moving != (layer == 1))
+        continue;
+      auto t = board.preview(tile);
+      RECT rect{lround(t.x), lround(t.y), lround(t.x + t.width),
+                lround(t.y + t.height)};
+      SetDCBrushColor(dc, t.row < 0          ? RGB(12, 116, 120)
+                          : t.id == selected ? RGB(40, 79, 176)
+                                             : RGB(85, 92, 165));
+      RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+      auto caption = t.row < 0 ? to_wstring(hostW) + L" × " + to_wstring(hostH)
+                               : L"#" + to_wstring(t.number);
+      DrawTextW(dc, caption.c_str(), -1, &rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+  BitBlt(screen, 0, 0, area.right, area.bottom, dc, 0, 0, SRCCOPY);
+  SelectObject(dc, oldPen);
+  SelectObject(dc, oldBrush);
+  SelectObject(dc, oldFont);
+  SelectObject(dc, oldBitmap);
+  DeleteObject(buffer);
+  DeleteDC(dc);
+  EndPaint(h, &ps);
+}
 LRESULT CALLBACK tile(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR,
-                      DWORD_PTR e) {
-  if (msg == WM_LBUTTONDOWN) {
-    SetCapture(h);
+                      DWORD_PTR) {
+  if (msg == WM_PAINT) {
+    paintBoard(h);
     return 0;
   }
-  if (msg == WM_LBUTTONUP && GetCapture() == h) {
-    ReleaseCapture();
-    POINT p;
-    GetCursorPos(&p);
-    ScreenToClient(root, &p);
-    int target = GetDlgCtrlID(ChildWindowFromPoint(root, p)) - 20;
-    int r = occupant(int(e));
+  if (msg == WM_ERASEBKGND)
+    return 1;
+  if (msg == WM_LBUTTONDOWN) {
+    int r = board.begin(GET_X_LPARAM(l), GET_Y_LPARAM(l));
     if (r >= 0) {
-      choose(r);
-      hub_place(r, target);
+      if (current() != r)
+        choose(r);
+      SetCapture(h);
       refresh();
     }
     return 0;
+  }
+  if (msg == WM_MOUSEMOVE && board.dragging()) {
+    board.dx = GET_X_LPARAM(l) - board.startX;
+    board.dy = GET_Y_LPARAM(l) - board.startY;
+    InvalidateRect(h, nullptr, FALSE);
+    return 0;
+  }
+  if (msg == WM_LBUTTONUP && GetCapture() == h) {
+    bool ok = board.finish(GET_X_LPARAM(l) - board.startX,
+                           GET_Y_LPARAM(l) - board.startY);
+    ReleaseCapture();
+    refresh();
+    if (!ok)
+      placementError();
+    return 0;
+  }
+  if (msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) {
+    board.cancel();
+    InvalidateRect(h, nullptr, FALSE);
   }
   return DefSubclassProc(h, msg, w, l);
 }
@@ -179,16 +256,15 @@ void build() {
   }
   widget(19, L"BUTTON", L"蓝牙广播", 20, 555, 185, 28, BS_AUTOCHECKBOX);
   label(3, L"", 20, 592, 215, 65);
-  int x[] = {254, 620, 437, 437}, y[] = {165, 165, 60, 270};
+  displaySize();
+  auto panel = widget(20, L"STATIC", L"屏幕排列", 260, 58, 528, 310, SS_NOTIFY);
+  SetWindowSubclass(panel, tile, 1, 0);
+  button(21, L"还原排列", 677, 12);
   for (int i = 0; i < 4; i++) {
-    auto b = button(20 + i, L"", x[i], y[i], 172, 94);
-    SetWindowSubclass(b, tile, 1, i);
     button(30 + i, L"", 260, 422 + i * 42, 528, 38);
     button(60 + i, names[i], 820 + i * 64, 105, 60);
   }
-  label(103, L"这台电脑", 482, 200);
-  label(104, L"Ctrl + Alt + Home 返回本机     1 / 2 / 3 / 4 切换方向", 265, 382,
-        526);
+  label(104, L"", 260, 379, 540, 40);
   label(50, L"", 820, 56, 263, 44);
   label(105, L"宽                 高                速度 ×", 820, 150, 275);
   for (int i = 0; i < 3; i++)
@@ -233,8 +309,8 @@ void action(int id) {
   }
   if (id == 19)
     radio_start(checked(19));
-  if (id >= 20 && id < 24)
-    choose(occupant(id - 20));
+  if (id == 21)
+    hub_reset_layout();
   if (id >= 30 && id < 34)
     choose(id - 30);
   if (id == 54 || id == 55)
@@ -244,8 +320,8 @@ void action(int id) {
   if (id == 58 && !hub_adjust(r, _wtoi(text(51).c_str()),
                               _wtoi(text(52).c_str()), _wtof(text(53).c_str())))
     MessageBox(root, L"宽高 1–32767，速度 0.25–3.00", L"检查参数", MB_OK);
-  if (id >= 60 && id < 64)
-    hub_place(r, id - 60);
+  if (id >= 60 && id < 64 && !hub_center(r, id - 60))
+    placementError();
   refresh();
 }
 LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -253,6 +329,10 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_CREATE:
     root = h;
     build();
+    return 0;
+  case WM_DISPLAYCHANGE:
+  case WM_SETTINGCHANGE:
+    displaySize();
     return 0;
   case WM_TIMER: {
     static int n = 0;

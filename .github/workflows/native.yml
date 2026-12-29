@@ -20,7 +20,7 @@ jobs:
           python3 tools/runtime.py android
           unzip -t runtime/PtrRelay.jar
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libuv1-dev libusb-1.0-0-dev
+        run: sudo apt-get update && sudo apt-get install -y xvfb xauth libgtk-4-dev libuv1-dev libusb-1.0-0-dev
       - if: runner.os == 'macOS'
         run: |
           brew install libusb libuv pkg-config
@@ -35,3 +35,28 @@ jobs:
         run: sh native/tests/test.sh
       - run: cmake --build build/ci --config Release --parallel
       - run: ctest --test-dir build/ci -C Release --output-on-failure
+      - name: Check GTK window startup on a virtual X11 display
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a env GDK_BACKEND=x11 G_DEBUG=fatal-criticals XDG_CONFIG_HOME="$RUNNER_TEMP/ptrrelay-config" bash -ec '
+            ./build/ci/PtrRelay &
+            app=$!
+            trap "kill $app 2>/dev/null || true" EXIT
+            sleep 3
+            kill -0 "$app"
+          '
+      - name: Check Win32 main window startup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath ./build/ci/Release/PtrRelay.exe -PassThru
+          try {
+            if (-not $app.WaitForInputIdle(15000)) { throw "Input queue was not ready" }
+            $app.Refresh()
+            if ($app.HasExited -or $app.MainWindowTitle -ne "PtrRelay") { throw "Main window missing" }
+          } finally {
+            if (-not $app.HasExited) {
+              $null = $app.CloseMainWindow()
+              if (-not $app.WaitForExit(5000)) { $app.Kill() }
+            }
+          }

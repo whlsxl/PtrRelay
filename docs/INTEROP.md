@@ -1,6 +1,6 @@
 # 四端互通与显示器排列提案
 
-[交互原型](layout.html) 可在本地浏览器打开。macOS 已接入主屏边缘拖动和分段链接，Windows、Linux 仍用固定方向。三端均已接入 Android UHID 的逻辑尺寸上报。其余能力见[计划](../dev-docs/plans/interop.md)。
+[交互原型](layout.html) 可在本地浏览器打开。macOS、Windows、Linux 已接入主屏边缘拖动、同侧错位排列和分段链接。三端均已接入 Android UHID 的逻辑尺寸上报。其余能力见[计划](../dev-docs/plans/interop.md)。
 
 ## F11 屏幕与坐标
 
