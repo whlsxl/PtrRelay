@@ -29,6 +29,13 @@ int main() {
     CHECK(!cross(screens, 0, Side::Top, 2200));
     screens[2].active = false;
     CHECK(!cross(screens, 0, Side::Right, 1200));
+    auto ranges = links(1920, 1080, {{1, 120, 432, 480, true},
+                                     {1, 600, 1280, 720, true}});
+    CHECK(ranges && ranges->at(0).start == 11 && ranges->at(0).end == 56);
+    CHECK(ranges->at(1).start == 56 && ranges->at(1).targetEnd == 67);
+    CHECK(!links(1920, 1080, {{1, 120, 432, 480, true}, {1, 599, 1280, 720, true}}));
+    CHECK(!links(1920, 1080, {{1, 1080, 432, 480, true}}));
+    CHECK(!links(1920, 1080, {{1, -120, 432, 480, true}, {2, 1820, 500, 400, true}}));
     screens[1].sx = 0;
     CHECK(!cross(screens, 0, Side::Right, 640));
   }
@@ -75,6 +82,15 @@ int main() {
   CHECK(!hub_adjust(0, -1, 3, 1));
   CHECK(hub_adjust(0, 200, 300, 2.5));
   CHECK(hub_width(0) == 200 && hub_speed(1) == 1 && hub_speed(0) == 2.5);
+  hub_display(1920, 1080);
+  CHECK(hub_dock(0, 1, 0));
+  CHECK(!hub_dock(1, 1, 299));
+  CHECK(hub_dock(1, 1, 300));
+  CHECK(hub_side(1) == 1 && hub_offset(1) == 300);
+  CHECK(!hub_dock(1, 1, 1080));
+  CHECK(hub_offset(1) == 300);
+  hub_reset_layout();
+  CHECK(hub_side(1) == hub_edge(1));
   hub_enable(1, 0);
   CHECK(!hub_enabled(1) && hub_enabled(0));
   hub_shutdown();

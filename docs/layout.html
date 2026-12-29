@@ -1,9 +1,9 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>UniControlHub · 排列显示器</title>
+<title>PtrRelay · 排列显示器</title>
 <style>
 *{box-sizing:border-box}body{margin:5vh auto;padding:0 4%;max-width:1180px;background:#f5f6f8;color:#202531;font:15px system-ui}header,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}h1{font-size:26px;margin:8px auto 8px 0}small{color:#576476;letter-spacing:.1em}button,select{font:inherit;background:white;border:1px solid #d4dce6;border-radius:9px;padding:7px 12px;cursor:pointer}p{line-height:1.7;color:#536079}svg{background:radial-gradient(#354357 1px,transparent 1px) 0 0/18px 18px,#162030;border-radius:18px;touch-action:none;user-select:none;width:100%;height:clamp(320px,57vh,620px);display:block}text{fill:white;text-anchor:middle;pointer-events:none}footer{padding:16px;background:white;border-radius:14px;margin-top:12px}output{font-variant-numeric:tabular-nums;color:#05665e}#info{margin-right:auto}line{cursor:crosshair}
 </style>
-<small>UNICONTROLHUB　/　交互原型</small>
+<small>PTRRELAY　/　交互原型</small>
 <header><h1>排列显示器</h1><select id="mode" aria-label="排列方式"><option>按系统缩放</option><option>按物理尺寸</option></select><button id="reset">还原排列</button></header>
 <p>拖动任意屏幕，松手后吸附到最近的可用边缘。将鼠标移到薄荷绿色接缝，查看两端的像素坐标。切换模式会重新排列示例。</p>
 <svg id="board" aria-label="四台示例设备的布局"></svg>

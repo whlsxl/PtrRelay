@@ -66,7 +66,7 @@ esac
     hub.hub_init(root.encode(), root.encode())
     hub.hub_start(1)
     assert not hub.hub_running() and "缺少本地服务" in hub.hub_log().decode()
-    (Path(root) / "UniHubServer_0.2.jar").touch()
+    (Path(root) / "PtrRelay.jar").touch()
     hub.hub_set(b"host", b"127.0.0.1")
     hub.hub_set(b"port", str(server.getsockname()[1]).encode())
     hub.hub_set(b"uhid", str(port).encode())
@@ -75,7 +75,7 @@ esac
     assert hub.hub_count() == 2 and "授权" in hub.hub_status(1).decode()
     phone.connect(("127.0.0.1", port))
     phone.setblocking(False)
-    phone.sendall(b"device_id:sim\n")
+    phone.sendall(b"device_id:sim\ndisplay:1080 2400 400\ndisplay:1 2 0\n")
     assert read(phone)[:2] == b"\x01\x01"
 
     def connect():
@@ -88,7 +88,8 @@ esac
         hub.hub_tick()
         peer.sendall(greeting[3:] + frame(b"QINF"))
         assert read(peer).endswith(b"Left")
-        assert read(peer).startswith(b"DINF")
+        info = read(peer)
+        assert info.startswith(b"DINF") and struct.unpack(">HH", info[8:12]) == (432, 960)
         peer.sendall(frame(b"CIAK") + frame(b"CALV"))
         assert read(peer) == b"CALV" and hub.hub_ready(0)
         return peer
@@ -107,5 +108,20 @@ esac
     with connect():
         hub.hub_enable(0, 0)
         assert not hub.hub_ready(0) and not hub.hub_enabled(0)
+    hub.hub_start(0)
+    # A harmless local process exercises service reload with no OS input capture.
+    service = Path(root) / "synergy-server"
+    service.write_text("#!/bin/sh\nexec sleep 30\n")
+    service.chmod(0o700)
+    hub.hub_set(b"host", b"")
+    hub.hub_display(1920, 1080)
+    hub.hub_start(1)
+    hub.hub_ble(b"screen", 1, None)
+    assert hub.hub_dock(2, 1, 108)
+    conf = Path(root) / "synergy.conf"
+    wait_for(lambda: "right(10,84) = Top(0,100)" in conf.read_text())
+    assert "left(0,100) = PtrRelay(10,84)" in conf.read_text()
+    hub.hub_ble(b"screen", 0, None)
+    wait_for(lambda: "right(10,84)" not in conf.read_text())
     hub.hub_shutdown()
     print("PASS: ADB discovery, Synergy handshake, HID, Unicode, reconnect, pause")

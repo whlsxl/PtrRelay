@@ -1,5 +1,6 @@
 #include "hub.h"
 #include "io.hpp"
+#include "layout.hpp"
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -19,8 +20,12 @@ std::map<string, string> prefs = {{"mode", "UHID"},
                                   {"lock", "Control+Alt+L"}};
 bool running = false, scanning = false, usbOK = false;
 Child *server = nullptr;
+int hostWidth = 0, hostHeight = 0;
+bool reloading = false;
+string currentLinks;
+void startServer();
 TCP *listener = nullptr;
-uint64_t nextScan = 0;
+uint64_t nextScan = 0, nextLayoutCheck = 0;
 int epoch = 0;
 const char *(*clipboard)() = nullptr;
 void (*asyncClipboard)(const char *) = nullptr;
@@ -39,7 +44,9 @@ int number(string key, int fallback, int low, int high) {
 }
 struct Device {
   string id, state = "等待设备", error;
-  int edge = 0, width = 8000, height = 8000, delay = 1;
+  int edge = 0, width = 800, height = 800, delay = 1;
+  int side = -1, offset = 0;
+  bool manualSize = false;
   double speed = 1;
   bool enabled = true, ready = false, online = false, opening = false;
   uint64_t retry = 0, deadline = 0, attempt = 0, pasting = 0;
@@ -174,6 +181,9 @@ struct Device {
                   local ? 25800 : number("port", 24800, 1, 65535));
   }
   void save() {
+    prefs[id + ".side"] = std::to_string(side);
+    prefs[id + ".offset"] = std::to_string(offset);
+    prefs[id + ".manual"] = manualSize ? "1" : "0";
     prefs[id + ".dir"] = std::to_string(edge);
     prefs[id + ".on"] = enabled ? "1" : "0";
     prefs[id + ".w"] = std::to_string(width);
@@ -209,8 +219,11 @@ Device *add(string id) {
     d->edge = (d->edge + 1) % 4;
   d->enabled = number(id + ".on", 1, 0, 1);
   d->speed = number(id + ".speed", 100, 25, 300) / 100.;
-  d->width = number(id + ".w", 8000, 1, 32767);
-  d->height = number(id + ".h", 8000, 1, 32767);
+  d->side = number(id + ".side", -1, -1, 3);
+  d->offset = number(id + ".offset", 0, -32767, 32767);
+  d->manualSize = number(id + ".manual", 0, 0, 1);
+  d->width = number(id + ".w", 800, 1, 32767);
+  d->height = number(id + ".h", 800, 1, 32767);
   auto p = d.get();
   p->input.send = [p](Bytes b) { p->report(b); };
   p->input.paste = [p] {
@@ -275,7 +288,22 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
         d->error.clear();
         s->send(command(1, mapBytes()));
       } else if (auto d = find(id)) {
-        if (line == "paste:ok") {
+        if (line.rfind("display:", 0) == 0) {
+          int w, h, dpi;
+          std::istringstream dims(line.substr(8));
+          if (!d->manualSize && (dims >> w >> h >> dpi) && w > 0 && h > 0 &&
+              w <= 32767 && h <= 32767 && dpi >= 80 && dpi <= 1280) {
+            auto logical = [dpi](int px) {
+              return std::clamp(int(std::round(px * 160.0 / dpi)), 1, 32767);
+            };
+            if (d->width != logical(w) || d->height != logical(h)) {
+              d->stop();
+              d->width = logical(w);
+              d->height = logical(h);
+              d->save();
+            }
+          }
+        } else if (line == "paste:ok") {
           d->pasting = 0;
           note("已请求 Android 粘贴");
         } else if (line == "paste:error") {
@@ -310,17 +338,16 @@ void setupADB(string serial, int step, int generation) {
   auto d = find("ADB " + serial);
   if (!d || !d->opening)
     return;
-  string jar = "UniHubServer_0.2.jar";
+  string jar = "PtrRelay.jar";
   std::vector<string> args = {adb, "-s", serial};
   if (step == 0)
     args.insert(args.end(), {"push", base + "/" + jar, "/data/local/tmp/"});
   if (step == 1)
-    args.insert(args.end(), {"reverse", "localabstract:uni",
+    args.insert(args.end(), {"reverse", "localabstract:ptrrelay",
                              "tcp:" + std::to_string(uhidPort())});
   if (step == 2)
     args.insert(args.end(), {"shell", "CLASSPATH=/data/local/tmp/" + jar,
-                             "app_process", "/", "UniHubServer", "-deviceId",
-                             serial, "-localSocket", "uni"});
+                             "app_process", "/", "PtrRelay", serial});
   Child::start(args, [serial, step, generation](int status, string) {
     if (generation != epoch)
       return;
@@ -335,7 +362,7 @@ void setupADB(string serial, int step, int generation) {
   });
 }
 void scanADB() {
-  if (!fs::is_regular_file(fs::u8path(base + "/UniHubServer_0.2.jar"))) {
+  if (!fs::is_regular_file(fs::u8path(base + "/PtrRelay.jar"))) {
     if (logs.find("缺少 Android 服务") == string::npos)
       note("缺少 Android 服务，请配置 runtime 或切换到 AOA");
     return;
@@ -458,22 +485,60 @@ void scanUSB() {
       d->detach();
   libusb_free_device_list(list, 1);
 }
+std::vector<layout::Dock> docks() {
+  std::vector<layout::Dock> result;
+  for (auto &d : devices) {
+    int side = d->side < 0 ? d->edge : d->side;
+    int offset =
+        d->side < 0
+            ? (side < 2 ? hostHeight - d->height : hostWidth - d->width) / 2
+            : d->offset;
+    result.push_back(
+        {side, offset, d->width, d->height, d->online && d->enabled});
+  }
+  return result;
+}
+string routing() {
+  std::ostringstream f;
+  const char *dirNames[] = {"left", "right", "up", "down"};
+  auto segments = layout::links(hostWidth, hostHeight, docks());
+  if (hostWidth && !segments)
+    return ""; // Invalid after a display change: keep shortcuts but disable seams.
+  if (!hostWidth) {
+    for (int i = 0; i < 4; ++i)
+      f << "    " << dirNames[i] << " = " << edges[i] << "\n";
+    for (int i = 0; i < 4; ++i)
+      f << "  " << edges[i] << ":\n    " << dirNames[i ^ 1] << " = PtrRelay\n";
+    return f.str();
+  }
+  std::ostringstream back;
+  for (size_t i = 0; i < segments->size(); ++i) {
+    const auto &a = (*segments)[i];
+    if (a.side < 0)
+      continue;
+    auto name = edges[devices[i]->edge];
+    string source =
+        "(" + std::to_string(a.start) + "," + std::to_string(a.end) + ")";
+    string dest = "(" + std::to_string(a.targetStart) + "," +
+                  std::to_string(a.targetEnd) + ")";
+    f << "    " << dirNames[a.side] << source << " = " << name << dest << "\n";
+    back << "  " << name << ":\n    " << dirNames[a.side ^ 1] << dest
+         << " = PtrRelay" << source << "\n";
+  }
+  return f.str() + back.str();
+}
 void config() {
   std::ofstream f(fs::u8path(dir + "/synergy.conf"));
-  f << "section: screens\n  UniControlHub:\n";
+  f << "section: screens\n  PtrRelay:\n";
   for (auto e : edges)
     f << "  " << e << ":\n";
-  f << "end\nsection: links\n  UniControlHub:\n";
-  const char *directions[] = {"left", "right", "up", "down"};
-  for (int i = 0; i < 4; i++)
-    f << "    " << directions[i] << " = " << edges[i] << "\n";
-  for (int i = 0; i < 4; i++)
-    f << "  " << edges[i] << ":\n    " << directions[i ^ 1]
-      << " = UniControlHub\n";
+  f << "end\nsection: links\n  PtrRelay:\n";
+  currentLinks = routing();
+  f << currentLinks;
   f << "end\nsection: options\n  clipboardSharing = false\n  "
        "relativeMouseMoves = true\n";
   f << "  keystroke(Control+Alt+Home) = lockCursorToScreen(off), "
-       "switchToScreen(UniControlHub)\n";
+       "switchToScreen(PtrRelay)\n";
   for (int i = 0; i < 4; i++)
     f << "  keystroke(Control+Alt+" << i + 1
       << ") = lockCursorToScreen(off), switchToScreen(" << edges[i] << ")\n";
@@ -484,6 +549,29 @@ void config() {
           string::npos)
     f << "  keystroke(" << lock << ") = ; lockCursorToScreen(toggle)\n";
   f << "end\n";
+}
+void startServer() {
+  config();
+  server = Child::start({base + "/synergy-server"
+#ifdef _WIN32
+                                ".exe"
+#endif
+                         ,
+                         "-c", dir + "/synergy.conf", "-n", "PtrRelay", "-a",
+                         "127.0.0.1:25800", "-f", "--no-restart", "--no-tray"},
+                        [generation = epoch](int, string out) {
+                          if (generation != epoch)
+                            return;
+                          server = nullptr;
+                          if (reloading) {
+                            reloading = false;
+                            startServer();
+                            return;
+                          }
+                          hub_start(0);
+                          note("服务退出，请检查权限和端口 25800 " +
+                               out.substr(0, 256));
+                        });
 }
 Device *at(int row) {
   return row >= 0 && size_t(row) < devices.size() ? devices[row].get()
@@ -520,6 +608,7 @@ void hub_init(const char *resources, const char *settings) {
 void hub_start(int on) {
   if (!on) {
     running = false;
+    reloading = false;
     ++epoch;
     scanning = false;
     for (auto &d : devices)
@@ -544,29 +633,14 @@ void hub_start(int on) {
   if (prefs["host"].empty()) {
     if (!fs::is_regular_file(fs::u8path(base + "/synergy-server"
 #ifdef _WIN32
-                                      ".exe"
+                                               ".exe"
 #endif
-                                      ))) {
+                                        ))) {
       running = false;
       note("缺少本地服务，请按 README 配置 runtime 或选择外部服务");
       return;
     }
-    config();
-    server = Child::start(
-        {base + "/synergy-server"
-#ifdef _WIN32
-                ".exe"
-#endif
-         ,
-         "-c", dir + "/synergy.conf", "-n", "UniControlHub", "-a",
-         "127.0.0.1:25800", "-f", "--no-restart", "--no-tray"},
-        [generation = epoch](int, string out) {
-          if (generation != epoch)
-            return;
-          server = nullptr;
-          hub_start(0);
-          note("服务退出，请检查权限和端口 25800 " + out.substr(0, 256));
-        });
+    startServer();
   } else
     note("外部服务 · " + prefs["host"]);
   nextScan = 0;
@@ -593,8 +667,18 @@ void hub_tick() {
     if (now() > item.second)
       item.first->close();
   }
-  for (auto &d : devices)
-    d->tick();
+  if (server && hostWidth && !reloading && now() >= nextLayoutCheck) {
+    nextLayoutCheck = now() + 150;
+    if (routing() != currentLinks) {
+      reloading = true;
+      for (auto &d : devices)
+        d->stop();
+      server->stop();
+    }
+  }
+  if (!reloading)
+    for (auto &d : devices)
+      d->tick();
 }
 void hub_shutdown() {
   hub_start(0);
@@ -637,6 +721,53 @@ const char *hub_status(int r) {
 int hub_width(int r) { return at(r) ? at(r)->width : 0; }
 int hub_height(int r) { return at(r) ? at(r)->height : 0; }
 double hub_speed(int r) { return at(r) ? at(r)->speed : 1; }
+void hub_display(int width, int height) {
+  if (width < 1 || height < 1 || width > 32767 || height > 32767)
+    return;
+  hostWidth = width;
+  hostHeight = height;
+}
+int hub_layout_valid() {
+  return layout::links(hostWidth, hostHeight, docks()).has_value();
+}
+int hub_side(int r) {
+  if (!at(r))
+    return -1;
+  auto positions = docks();
+  return layout::links(hostWidth, hostHeight, positions) ? positions[r].side
+                                                         : at(r)->edge;
+}
+int hub_offset(int r) {
+  if (!at(r))
+    return 0;
+  auto positions = docks();
+  if (layout::links(hostWidth, hostHeight, positions))
+    return positions[r].offset;
+  auto d = at(r);
+  return (d->edge < 2 ? hostHeight - d->height : hostWidth - d->width) / 2;
+}
+int hub_dock(int r, int side, int offset) {
+  auto d = at(r);
+  if (!d || !d->online || !d->enabled || !hostWidth || side < 0 || side > 3 ||
+      offset < -32767 || offset > 32767)
+    return 0;
+  auto positions = docks();
+  positions[r].side = side;
+  positions[r].offset = offset;
+  if (!layout::links(hostWidth, hostHeight, positions))
+    return 0;
+  d->side = side;
+  d->offset = offset;
+  d->save();
+  return 1;
+}
+void hub_reset_layout() {
+  for (auto &d : devices) {
+    d->side = -1;
+    d->offset = 0;
+    d->save();
+  }
+}
 void hub_place(int r, int edge) {
   auto d = at(r);
   if (!d || edge < 0 || edge > 3 || edge == d->edge)
@@ -667,8 +798,10 @@ int hub_adjust(int r, int width, int height, double speed) {
   if (!d || width < 1 || height < 1 || width > 32767 || height > 32767 ||
       !(speed >= .25 && speed <= 3))
     return 0;
-  if (width != d->width || height != d->height)
+  if (width != d->width || height != d->height) {
+    d->manualSize = true;
     d->stop();
+  }
   d->width = width;
   d->height = height;
   d->speed = speed;

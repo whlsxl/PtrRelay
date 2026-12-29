@@ -56,11 +56,68 @@ inline std::optional<Landing> cross(const std::vector<Display> &screens,
     auto pixel = [](double v, int n) {
       return int(std::clamp(std::floor(v + 1e-8), 0., double(n - 1)));
     };
-    hit = Landing{i, vertical ? (side == Side::Left ? b.pixelsX - 1 : 0)
-                              : pixel((t - b.x) * b.sx, b.pixelsX),
+    hit = Landing{i,
+                  vertical ? (side == Side::Left ? b.pixelsX - 1 : 0)
+                           : pixel((t - b.x) * b.sx, b.pixelsX),
                   vertical ? pixel((t - b.y) * b.sy, b.pixelsY)
                            : (side == Side::Top ? b.pixelsY - 1 : 0)};
   }
   return hit;
+}
+} // namespace uch::layout
+
+namespace uch::layout {
+// Synergy segments use integer percentages of the source and target edges.
+struct Dock {
+  int side, offset, width, height;
+  bool enabled;
+};
+struct Link {
+  int side, start, end, targetStart, targetEnd;
+};
+inline std::optional<std::vector<Link>> links(int w, int h,
+                                              const std::vector<Dock> &docks) {
+  std::vector<Link> result;
+  for (const auto &d : docks) {
+    if (!d.enabled) {
+      result.push_back({-1, 0, 0, 0, 0});
+      continue;
+    }
+    const int source = d.side < 2 ? h : w;
+    const int target = d.side < 2 ? d.height : d.width;
+    if (d.side < 0 || d.side > 3 || source <= 0 || target <= 0 ||
+        d.offset <= -target || d.offset >= source)
+      return {};
+    auto percent = [](double value, int total) {
+      return int(std::round(value * 100 / total));
+    };
+    int lo = std::max(0, d.offset);
+    int hi = std::min(source, d.offset + target);
+    Link link{d.side, percent(lo, source), percent(hi, source),
+              percent(lo - d.offset, target), percent(hi - d.offset, target)};
+    if (link.start >= link.end || link.targetStart >= link.targetEnd)
+      return {};
+    for (size_t j = 0; j < result.size(); ++j) {
+      const auto &other = docks[j];
+      if (!other.enabled)
+        continue;
+      auto rectangle = [w, h](const Dock &p) -> Display {
+        return {p.width,
+                p.height,
+                1,
+                1,
+                double(p.side == 0   ? -p.width
+                       : p.side == 1 ? w
+                                     : p.offset),
+                double(p.side == 2   ? -p.height
+                       : p.side == 3 ? h
+                                     : p.offset)};
+      };
+      if (overlaps(rectangle(d), rectangle(other)))
+        return {};
+    }
+    result.push_back(link);
+  }
+  return result;
 }
 } // namespace uch::layout

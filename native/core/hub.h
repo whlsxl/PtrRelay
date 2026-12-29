@@ -23,6 +23,13 @@ int hub_ready(int row);
 int hub_width(int row);
 int hub_height(int row);
 double hub_speed(int row);
+// A dock is a host side (left, right, top, bottom) and logical offset.
+void hub_display(int width, int height);
+int hub_layout_valid(void);
+int hub_side(int row);
+int hub_offset(int row);
+int hub_dock(int row, int side, int offset);
+void hub_reset_layout(void);
 void hub_place(int row, int edge);
 void hub_enable(int row, int enabled);
 int hub_adjust(int row, int width, int height, double speed);

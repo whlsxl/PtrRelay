@@ -123,7 +123,7 @@ void activate(GtkApplication *app, gpointer) {
         },
         new string(id));
   });
-  gtk_window_set_title(GTK_WINDOW(window), "UniControlHub");
+  gtk_window_set_title(GTK_WINDOW(window), "PtrRelay");
   gtk_window_set_default_size(GTK_WINDOW(window), 1000, 720);
   auto header = gtk_header_bar_new();
   gtk_window_set_titlebar(GTK_WINDOW(window), header);
@@ -296,9 +296,9 @@ void activate(GtkApplication *app, gpointer) {
 int main(int argc, char **argv) {
   auto dir = std::filesystem::canonical("/proc/self/exe").parent_path();
   hub_init(dir.c_str(),
-           (string(g_get_user_config_dir()) + "/UniControlHub").c_str());
+           (string(g_get_user_config_dir()) + "/PtrRelay").c_str());
   auto app =
-      gtk_application_new("app.unicontrolhub.native", G_APPLICATION_FLAGS_NONE);
+      gtk_application_new("io.github.whlsxl.ptrrelay", G_APPLICATION_FLAGS_NONE);
   g_signal_connect(app, "activate", G_CALLBACK(activate), nullptr);
   int status = g_application_run(G_APPLICATION(app), argc, argv);
   hub_shutdown();

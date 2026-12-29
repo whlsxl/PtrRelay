@@ -7,7 +7,6 @@ from pathlib import Path
 
 BASE = "https://raw.githubusercontent.com/"
 UPSTREAM = "rohitsangwan01/uni_control_hub/1a77f8115e8734a4036d9fa1da96f7bbe25eed4e/"
-ANDROID = "whlsxl/uni_control_hub/835469f873376e2f59c4a2d712931ea221c7bc29/"
 FILES = {
     "Darwin-arm64": (UPSTREAM + "macos/synergy_arm64", "synergy-server",
         "33502d4a3f9cbdc1b2188cb2c2afc83d6b9ba5b5e9758ca2ee432c6e361ef6de"),
@@ -21,8 +20,6 @@ FILES = {
         "7fa53cfd992ddc271c758c4a32cf7c306004a93f9250e786dfd82a5c1b29a7b0"),
     "ssl": (UPSTREAM + "windows/libssl-1_1-x64.dll", "libssl-1_1-x64.dll",
         "7c2272fa7406bd336b5a571f415d4607d127ae72651b8b41d7d397ff2fd2297b"),
-    "android": (ANDROID + "assets/UniHubServer_0.2.jar", "UniHubServer_0.2.jar",
-        "98f65fcc2f408920ef2dbe58dbe3abd91cccd4113d76162e860aa180b8aa7a6f"),
 }
 
 
@@ -30,7 +27,8 @@ def main():
     targets = []
     for option in sys.argv[1:]:
         if option == "android":
-            targets.append("android")
+            from android import build
+            build()
         elif option == "server":
             host = platform.system() + "-" + platform.machine()
             if host not in FILES:
@@ -40,7 +38,7 @@ def main():
                 targets.extend(["crypto", "ssl"])
         else:
             sys.exit("Unknown component")
-    if not targets:
+    if len(sys.argv) == 1:
         sys.exit("Usage: python3 tools/runtime.py server [android]")
     root = Path(__file__).resolve().parents[1] / "runtime"
     root.mkdir(exist_ok=True)

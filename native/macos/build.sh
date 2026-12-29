@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export MACOSX_DEPLOYMENT_TARGET=12.0
-app=build/native/UniControlHub.app
+app=build/native/PtrRelay.app
 mkdir -p "$app/Contents/"{MacOS,Resources} build/native/cache
-for file in UniHubServer_0.2.jar synergy-server; do
+for file in PtrRelay.jar synergy-server; do
   if [[ -f "runtime/$file" ]]; then
     cp "runtime/$file" "$app/Contents/Resources/"
   else
@@ -18,9 +18,9 @@ done
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>UniControlHub</string>
-<key>CFBundleIdentifier</key><string>app.unicontrolhub.native</string>
-<key>CFBundleExecutable</key><string>UniControlHub</string>
+<key>CFBundleName</key><string>PtrRelay</string>
+<key>CFBundleIdentifier</key><string>io.github.whlsxl.ptrrelay</string>
+<key>CFBundleExecutable</key><string>PtrRelay</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
@@ -29,6 +29,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 clang++ -std=c++17 -Wall -O2 -c native/core/hub.cpp $(pkg-config --cflags libusb-1.0 libuv) -o build/native/hub.o
-swiftc -swift-version 5 -parse-as-library -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/Hub.swift build/native/hub.o "$(pkg-config --variable=libdir libuv)/libuv.a" "$(pkg-config --variable=libdir libusb-1.0)/libusb-1.0.a" -lc++ -framework IOKit -framework Security -framework CoreFoundation -framework SystemConfiguration -o "$app/Contents/MacOS/UniControlHub"
+swiftc -swift-version 5 -parse-as-library -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/Hub.swift build/native/hub.o "$(pkg-config --variable=libdir libuv)/libuv.a" "$(pkg-config --variable=libdir libusb-1.0)/libusb-1.0.a" -lc++ -framework IOKit -framework Security -framework CoreFoundation -framework SystemConfiguration -o "$app/Contents/MacOS/PtrRelay"
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"

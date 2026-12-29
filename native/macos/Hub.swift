@@ -1,7 +1,7 @@
 import AppKit
 import CoreBluetooth
 import SwiftUI
-import UniformTypeIdentifiers
+
 
 private var pasteBuffer: UnsafeMutablePointer<CChar>?
 private func readPasteboard() -> UnsafePointer<CChar>? {
@@ -71,7 +71,7 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
     }
     if active {
       peripheral.startAdvertising([
-        CBAdvertisementDataLocalNameKey: "UniControlHub",
+        CBAdvertisementDataLocalNameKey: "PtrRelay",
         CBAdvertisementDataServiceUUIDsKey: [service.uuid],
       ])
     }
@@ -112,7 +112,12 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
   let id: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool
+  let side: Int32, offset: CGFloat, width: CGFloat, height: CGFloat
   init(_ i: Int32) {
+    side = hub_side(i)
+    offset = CGFloat(hub_offset(i))
+    width = CGFloat(hub_width(i))
+    height = CGFloat(hub_height(i))
     id = String(cString: hub_id(i))
     row = i
     edge = hub_edge(i)
@@ -123,6 +128,13 @@ struct Device: Identifiable, Equatable {
 }
 final class Model: ObservableObject {
   @Published var devices: [Device] = []
+  @Published var layoutValid = true
+  @Published var primary = CGSize(width: 1440, height: 900)
+  func updateScreen() {
+    guard let frame = NSScreen.screens.first?.frame else { return }
+    primary = frame.size
+    hub_display(Int32(frame.width), Int32(frame.height))
+  }
   @Published var live = false
   @Published var log = ""
   @Published var radio = ""
@@ -130,8 +142,12 @@ final class Model: ObservableObject {
   private var ticks = 0
   init() {
     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-      .appendingPathComponent("UniControlHubNative")
+      .appendingPathComponent("PtrRelay")
     hub_init(Bundle.main.resourcePath!, dir.path)
+    updateScreen()
+    NotificationCenter.default.addObserver(
+      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+    ) { [weak self] _ in self?.updateScreen() }
     hub_clipboard(readPasteboard)
     timer = Timer(timeInterval: 0.008, repeats: true) { [weak self] _ in self?.tick() }
     RunLoop.main.add(timer!, forMode: .common)
@@ -147,6 +163,7 @@ final class Model: ObservableObject {
     ticks += 1
     if ticks % 20 != 0 { return }
     let rows = (0..<hub_count()).map(Device.init)
+    if layoutValid != (hub_layout_valid() != 0) { layoutValid.toggle() }
     if rows != devices { devices = rows }
     if live != (hub_running() != 0) { live.toggle() }
     let current = String(cString: hub_log())
@@ -167,7 +184,7 @@ struct Detail: View {
     VStack(alignment: .leading, spacing: 16) {
       Text(device.id).font(.title2.bold())
       HStack {
-        Text("虚拟尺寸")
+        Text("逻辑尺寸")
         TextField("宽", text: $width)
         Text("×")
         TextField("高", text: $height)
@@ -210,6 +227,85 @@ struct Detail: View {
     }
   }
 }
+struct Arrangement: View {
+  @ObservedObject var model: Model
+  @State private var dragging = ""
+  @State private var delta = CGSize.zero
+  @State private var message = ""
+
+  private func rect(_ d: Device) -> CGRect {
+    let screen = model.primary
+    let x = d.side == 0 ? -d.width : d.side == 1 ? screen.width : d.offset
+    let y = d.side == 2 ? -d.height : d.side == 3 ? screen.height : d.offset
+    return CGRect(x: x, y: y, width: d.width, height: d.height)
+  }
+
+  private func drop(_ d: Device, _ point: CGPoint) {
+    defer { dragging = ""; delta = .zero }
+    guard String(cString: hub_id(d.row)) == d.id else { return }
+    let screen = model.primary
+    let distances = [abs(point.x + d.width/2), abs(point.x - screen.width - d.width/2),
+                     abs(point.y + d.height/2), abs(point.y - screen.height - d.height/2)]
+    let side = distances.indices.min { distances[$0] < distances[$1] }!
+    let start = side < 2 ? point.y - d.height/2 : point.x - d.width/2
+    let end = side < 2 ? screen.height : screen.width
+    let length = side < 2 ? d.height : d.width
+    let offset = Int32(min(end - 1, max(1 - length, start.rounded())))
+    message = hub_dock(d.row, Int32(side), offset) == 1
+      ? "已保存，正在重新连接输入服务。" : "位置重叠或接缝太短，请换个位置。"
+  }
+
+  var body: some View {
+    let screen = model.primary
+    let devices = model.devices.filter { $0.ready && $0.enabled }
+    let extent = devices.reduce(CGRect(origin: .zero, size: screen)) { $0.union(rect($1)) }
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("拖动已连接的屏幕，松手后吸附到主屏边缘。").foregroundStyle(.secondary)
+        Spacer()
+        Button("还原排列") { hub_reset_layout(); message = "" }
+      }
+      if !model.layoutValid {
+        Text("屏幕尺寸或位置冲突，边缘切换已暂停。请还原排列或调整逻辑尺寸。").foregroundColor(.orange)
+      }
+      GeometryReader { proxy in
+        let k = min(proxy.size.width / (extent.width + screen.width * 0.5),
+                    proxy.size.height / (extent.height + screen.height * 0.7))
+        let ox = proxy.size.width / 2 - extent.midX * k
+        let oy = proxy.size.height / 2 - extent.midY * k
+        ZStack(alignment: .topLeading) {
+          RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.08))
+          VStack(spacing: 5) {
+            Text("这台 Mac").bold()
+            Text("\(Int(screen.width)) × \(Int(screen.height))").font(.caption)
+          }.foregroundStyle(.white)
+            .frame(width: screen.width * k, height: screen.height * k)
+            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
+            .clipped().position(x: ox + screen.width*k/2, y: oy + screen.height*k/2)
+          ForEach(devices) { d in
+            let r = rect(d)
+            Text("#\(d.edge + 1)").font(.headline).foregroundStyle(.white)
+              .frame(width: d.width*k, height: d.height*k)
+              .background(Color.indigo, in: RoundedRectangle(cornerRadius: 6))
+              .clipped()
+              .position(x: ox + r.midX*k, y: oy + r.midY*k)
+              .offset(dragging == d.id ? delta : .zero)
+              .zIndex(dragging == d.id ? 2 : 1)
+              .help("\(d.id) · \(Int(d.width)) × \(Int(d.height))")
+              .gesture(DragGesture(coordinateSpace: .named("screens"))
+                .onChanged { v in dragging = d.id; delta = v.translation }
+                .onEnded { v in
+                  drop(d, CGPoint(x: r.midX + v.translation.width/k, y: r.midY + v.translation.height/k))
+                })
+          }
+        }.coordinateSpace(name: "screens")
+      }.frame(height: 300)
+      Text(message.isEmpty ? "按逻辑尺寸排列 · 相对鼠标模式下落点为近似值" : message)
+        .font(.caption).foregroundStyle(.secondary)
+    }
+  }
+}
+
 struct Dashboard: View {
   @ObservedObject var model: Model
   @State private var selection: Int? = 0
@@ -223,27 +319,6 @@ struct Dashboard: View {
   @State private var lock = pref("lock")
   @State private var status = ""
   let labels = ["左", "右", "上", "下"]
-  func edge(_ index: Int32) -> some View {
-    let d = model.devices.first { $0.edge == index }
-    return VStack(spacing: 6) {
-      Image(systemName: d == nil ? "plus" : "iphone").font(.title2)
-      Text(d?.id ?? labels[Int(index)] + "侧空位").lineLimit(1).truncationMode(.middle)
-      Text(d?.state ?? "拖入设备").font(.caption).foregroundStyle(.secondary)
-    }.frame(width: 174, height: 95).background(
-      (d == nil ? Color.secondary : Color.teal).opacity(0.09),
-      in: RoundedRectangle(cornerRadius: 12)
-    )
-    .onDrag { NSItemProvider(object: (d?.id ?? "") as NSString) }
-    .onDrop(of: [UTType.text], isTargeted: nil) { providers in
-      _ = providers.first?.loadObject(ofClass: NSString.self) { value, _ in
-        guard let key = value as? String else { return }
-        DispatchQueue.main.async {
-          if let row = model.devices.first(where: { $0.id == key }) { hub_place(row.row, index) }
-        }
-      }
-      return true
-    }
-  }
   var body: some View {
     NavigationView {
       List(selection: $selection) {
@@ -287,21 +362,8 @@ struct Dashboard: View {
           } else {
             Text(model.log.components(separatedBy: "\n").first ?? "").foregroundStyle(.secondary)
             if host.isEmpty {
-              VStack {
-                edge(2)
-                HStack {
-                  edge(0)
-                  VStack {
-                    Image(systemName: "desktopcomputer").font(.largeTitle)
-                    Text("这台 Mac").bold()
-                  }.frame(width: 174, height: 95).background(
-                    Color.teal, in: RoundedRectangle(cornerRadius: 12)
-                  ).foregroundStyle(.white)
-                  edge(1)
-                }
-                edge(3)
-              }.frame(maxWidth: .infinity)
-              Text("⌃⌥ Home  返回本机      ⌃⌥ 1 / 2 / 3 / 4  左 / 右 / 上 / 下").font(.callout)
+              Arrangement(model: model)
+              Text("⌃⌥ Home  返回本机      ⌃⌥ 1–4  按设备编号切换").font(.callout)
             }
             if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置开启蓝牙。") }
             ForEach(model.devices) { device in
@@ -312,12 +374,7 @@ struct Dashboard: View {
                   Text(device.state).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Menu(labels[Int(device.edge)]) {
-                  ForEach(0..<4, id: \.self) { i in
-                    Button(labels[i]) { hub_place(device.row, Int32(i)) }
-                  }
-                }
-                .frame(width: 70)
+                Text("#\(device.edge + 1) · \(labels[Int(device.side)])侧").foregroundStyle(.secondary)
                 Button("详情") { detail = device }
                 if !device.ready && device.enabled { Button("重试") { hub_enable(device.row, 1) } }
                 Toggle(
@@ -375,7 +432,7 @@ struct Dashboard: View {
 @main struct NativeApp: App {
   private let model = Model()
   var body: some Scene {
-    WindowGroup("UniControlHub") { Dashboard(model: model) }.commands {
+    WindowGroup("PtrRelay") { Dashboard(model: model) }.commands {
       CommandGroup(replacing: .newItem) {}
     }
   }

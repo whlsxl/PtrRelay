@@ -280,17 +280,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   wchar_t path[32768];
   GetModuleFileName(nullptr, path, 32768);
   hub_init(filesystem::path(path).parent_path().u8string().c_str(),
-           (utf(_wgetenv(L"LOCALAPPDATA")) + "\\UniControlHub").c_str());
+           (utf(_wgetenv(L"LOCALAPPDATA")) + "\\PtrRelay").c_str());
   hub_clipboard(clipboard);
   WNDCLASS c{};
   c.hInstance = instance;
   c.lpfnWndProc = proc;
-  c.lpszClassName = L"UniControlHub";
+  c.lpszClassName = L"PtrRelay";
   c.hCursor = LoadCursor(nullptr, IDC_ARROW);
   c.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
   RegisterClass(&c);
   auto h = CreateWindow(
-      c.lpszClassName, L"UniControlHub",
+      c.lpszClassName, L"PtrRelay",
       WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT,
       CW_USEDEFAULT, 1120, 760, nullptr, nullptr, instance, nullptr);
   ShowWindow(h, show);

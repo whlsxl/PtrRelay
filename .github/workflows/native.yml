@@ -13,9 +13,12 @@ jobs:
         os: [ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - if: runner.os == 'Linux'
-        run: python3 tools/check_docs.py
+        run: |
+          python3 tools/check_docs.py
+          python3 tools/runtime.py android
+          unzip -t runtime/PtrRelay.jar
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libuv1-dev libusb-1.0-0-dev
       - if: runner.os == 'macOS'
