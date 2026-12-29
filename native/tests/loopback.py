@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket() as server, socket.so
     adb = Path(root) / "adb"
     adb.write_text("""#!/bin/sh
 case "$1" in
- devices) printf 'List of devices attached\\nsim\\tdevice\\nlocked\\tunauthorized\\n' ;;
+ devices) printf 'List of devices attached\\nsim                device model:Demo_Pad transport_id:1\\nlocked\\tunauthorized\\n' ;;
  -s) if [ "$4" = settings ]; then echo "Test Pad"; elif [ "$3" = shell ]; then touch "$(dirname "$0")/ready"; sleep 2; fi ;;
 esac
 """)
@@ -165,15 +165,25 @@ esac
     hub.hub_start(0)
     # A harmless local process exercises service reload with no OS input capture.
     service = Path(root) / "synergy-server"
-    service.write_text("#!/bin/sh\ntrap '' TERM HUP\nexec sleep 30\n")
+    service.write_text(f"""#!{sys.executable}
+import signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGHUP, lambda *_: Path(__file__).with_name("hot").touch())
+Path(__file__).with_name("listening").touch()
+time.sleep(60)
+""")
     service.chmod(0o700)
     hub.hub_set(b"host", b"")
     hub.hub_display(1920, 1080)
     hub.hub_start(1)
+    wait_for(lambda: (Path(root) / "listening").exists())
     hub.hub_ble(b"screen", 1, None)
     assert hub.hub_dock(2, 1, 108)
     conf = Path(root) / "synergy.conf"
     wait_for(lambda: "right(10,84) = Top(0,100)" in conf.read_text())
+    if sys.platform == "darwin":
+        wait_for(lambda: (Path(root) / "hot").exists())
     assert "left(0,100) = PtrRelay(10,84)" in conf.read_text()
     hub.hub_ble(b"tail", 1, None)
     assert hub.hub_drop(3, c.c_double(3120), c.c_double(508))

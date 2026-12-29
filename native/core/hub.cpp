@@ -521,11 +521,12 @@ void scanADB() {
     string line;
     std::set<string> seen;
     while (std::getline(rows, line)) {
-      if (line.find('\t') == string::npos)
-        continue;
+      // devices -l pads the serial with spaces, while devices uses a tab.
       std::istringstream row(line);
       string serial, state;
-      row >> serial >> state;
+      if (!(row >> serial >> state) ||
+          (state != "device" && state != "offline" && state != "unauthorized"))
+        continue;
       if (serial.empty() || serial.find_first_not_of(
                                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST"
                                 "UVWXYZ0123456789._:-[]%") != string::npos)
@@ -712,6 +713,7 @@ void config() {
 }
 void startServer() {
   config();
+  uv_update_time(&loop);
   serverStarted = now();
   server = Child::start({base + "/synergy-server"
 #ifdef _WIN32
