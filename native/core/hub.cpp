@@ -42,7 +42,41 @@ int number(string key, int fallback, int low, int high) {
     return fallback;
   }
 }
+void (*receiveClip)(const char *) = nullptr;
 struct Device {
+  bool syncing = false, literal = false;
+  bool aligned = false;
+  string pendingText;
+  uint64_t flushAt = 0;
+  void sync(bool on) {
+    if (phone && syncing != on)
+      phone->send(command(6, bytes({on ? 1 : 0})));
+    syncing = on;
+  }
+  void flushText() {
+    if (!pendingText.empty() && !pasting && ready && phone) {
+      text(pendingText);
+      pendingText.clear();
+    }
+  }
+  bool compose(const Bytes &b) {
+    if (!literal || !phone || b.size() < 8)
+      return false;
+    int ch = u16(b, 4), mods = u16(b, 6);
+    if (b.compare(0, 4, "DKDN") != 0 || (mods & (2 | 4 | 16 | 32)))
+      return false;
+    if (ch == 0xef08 && !pendingText.empty()) {
+      pendingText.pop_back();
+      return true;
+    }
+    if (ch < 32 || ch > 126 || pendingText.size() >= 65536)
+      return false;
+    if ((mods & 1) && ch >= 'a' && ch <= 'z')
+      ch -= 32;
+    pendingText += char(ch);
+    flushAt = now() + 160;
+    return true;
+  }
   string id, state = "等待设备", error;
   int edge = 0, width = 800, height = 800, delay = 1;
   int side = -1, offset = 0, mm = 0;
@@ -89,6 +123,7 @@ struct Device {
     return 1;
   }
   void stop() {
+    pendingText.clear();
     if (ready)
       input.reset();
     ready = false;
@@ -102,6 +137,9 @@ struct Device {
     decoder.pending.clear();
   }
   void detach() {
+    sync(false);
+    literal = false;
+    aligned = false;
     stop();
     online = false;
     opening = false;
@@ -141,10 +179,23 @@ struct Device {
       deadline = 0;
     } else if (op == "CBYE" || op[0] == 'E')
       peer->close();
-    else if (ready)
+    else if (ready) {
+      if (compose(b))
+        return;
+      if (op == "COUT" || op == "DMDN" || op == "DKDN") {
+        flushText();
+        pendingText.clear();
+      }
+      if (op == "CINN" && phone && b.size() >= 8 && !input.buttons) {
+        aligned = false;
+        phone->send(command(8, b.substr(4, 4) + word(width) + word(height)));
+      }
       input.event(b, speed, prefs["invert"] == "1");
+    }
   }
   void tick() {
+    if (now() >= flushAt)
+      flushText();
     if (pasting && now() > pasting) {
       pasting = 0;
       fail("粘贴超时");
@@ -166,6 +217,7 @@ struct Device {
     peer = new TCP;
     peer->lost = [this] {
       peer = nullptr;
+      pendingText.clear();
       if (ready)
         input.reset();
       ready = false;
@@ -267,7 +319,7 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
   s->receive = [s, data = string(),
                 id = string()](const string &chunk) mutable {
     data += chunk;
-    if (data.size() > 8192) {
+    if (data.size() > 155000) {
       s->close();
       return;
     }
@@ -296,8 +348,10 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
         if (line.rfind("display:", 0) == 0) {
           int w, h, dpi;
           std::istringstream dims(line.substr(8));
-          if (!d->manualSize && (dims >> w >> h >> dpi) && w > 0 && h > 0 &&
-              w <= 32767 && h <= 32767 && dpi >= 80 && dpi <= 1280) {
+          if ((dims >> w >> h >> dpi) && w > 0 && h > 0 && w <= 32767 &&
+              h <= 32767 && dpi >= 80 && dpi <= 1280) {
+            if (d->manualSize)
+              continue;
             auto logical = [dpi](int px) {
               return std::clamp(int(std::round(px * 160.0 / dpi)), 1, 32767);
             };
@@ -308,6 +362,15 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
               d->save();
             }
           }
+        } else if (line == "cursor:ok" || line == "cursor:relative") {
+          d->aligned = line == "cursor:ok";
+        } else if (line.rfind("clip:", 0) == 0) {
+          if (d->phone == s && d->syncing && d->enabled && receiveClip &&
+              line.size() > 5 && line.size() <= 87389)
+            receiveClip(line.c_str() + 5);
+        } else if (line == "clip-error") {
+          d->sync(false);
+          d->fail("剪贴板权限不可用，同步已停止");
         } else if (line == "paste:ok") {
           d->pasting = 0;
           note("已请求 Android 粘贴");
@@ -315,7 +378,7 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
           d->pasting = 0;
           d->fail("系统拒绝剪贴板或粘贴");
         } else
-          d->fail(line);
+          d->fail("无法识别 Android 回复");
       }
     }
   };
@@ -396,6 +459,10 @@ void scanADB() {
                                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST"
                                 "UVWXYZ0123456789._:-[]%") != string::npos)
         continue;
+#ifndef PTRRELAY_TEST_ADB
+      if (auto only = getenv("PTRRELAY_SERIAL"); only && *only && serial != only)
+        continue;
+#endif
       auto id = "ADB " + serial;
       seen.insert(id);
       auto d = add(id);
@@ -617,6 +684,10 @@ void hub_init(const char *resources, const char *settings) {
     if (fs::exists(path))
       adb = path;
   }
+#endif
+#ifndef PTRRELAY_TEST_ADB
+  if (auto path = getenv("PTRRELAY_ADB"); path && *path)
+    adb = path;
 #endif
   usbOK = libusb_init(nullptr) == 0;
   note("Ctrl + Alt + Home  ·  返回本机");
@@ -872,6 +943,10 @@ void hub_enable(int r, int enabled) {
   if (!d)
     return;
   d->stop();
+  if (!enabled) {
+    d->sync(false);
+    d->literal = false;
+  }
   d->enabled = enabled;
   d->error.clear();
   d->save();
@@ -895,6 +970,44 @@ int hub_adjust(int r, int width, int height, double speed) {
 int hub_send(int r, const char *text) {
   return at(r) && text ? at(r)->text(text) : 0;
 }
+void hub_clip_receive(void (*cb)(const char *)) { receiveClip = cb; }
+int hub_sync_row() {
+  for (int i = 0; i < hub_count(); ++i)
+    if (at(i)->syncing)
+      return i;
+  return -1;
+}
+int hub_sync(int row, int enabled) {
+  auto d = at(row);
+  if (!d || (enabled && (!d->phone || !d->enabled || !receiveClip)))
+    return 0;
+  if (enabled)
+    for (auto &other : devices)
+      if (other.get() != d)
+        other->sync(false);
+  d->sync(enabled != 0);
+  return 1;
+}
+int hub_copy(int row, const char *value) {
+  auto d = at(row);
+  if (!d || !d->syncing || !d->phone || !value || !*value || d->pasting)
+    return 0;
+  string text(value);
+  if (text.size() > 65536)
+    return 0;
+  d->phone->send(command(7, text));
+  return 1;
+}
+int hub_literal(int row, int enabled) {
+  auto d = at(row);
+  if (!d || !d->phone || !d->enabled)
+    return 0;
+  d->literal = enabled != 0;
+  d->pendingText.clear();
+  return 1;
+}
+int hub_aligned(int row) { return at(row) && at(row)->aligned; }
+int hub_literal_enabled(int row) { return at(row) && at(row)->literal; }
 void hub_clipboard(const char *(*cb)()) { clipboard = cb; }
 const uint8_t *hub_descriptor(int *size) {
   *size = sizeof descriptor;

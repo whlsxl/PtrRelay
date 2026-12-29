@@ -1,4 +1,5 @@
 """Exercise the compiled hub with a fake ADB CLI and two loopback peers."""
+import base64
 import ctypes as c
 import socket
 import struct
@@ -95,6 +96,41 @@ esac
         return peer
 
     with connect() as peer:
+        received = []
+        callback = c.CFUNCTYPE(None, c.c_char_p)(received.append)
+        hub.hub_clip_receive(callback)
+        assert hub.hub_sync_row() == -1 and not hub.hub_copy(0, b"off")
+        phone.sendall(b"clip:YmFk\n")
+        peer.sendall(frame(b"CINN" + struct.pack(">HH", 0, 240)))
+        assert read(phone) == bytes([8, 1]) + struct.pack(">HHHH", 0, 240, 432, 960)
+        phone.sendall(b"cursor:ok\n")
+        wait_for(lambda: hub.hub_aligned(0))
+        assert not received
+        assert hub.hub_sync(0, 1) and hub.hub_sync_row() == 0
+        assert read(phone) == bytes([6, 1, 1])
+        data = "跨端🙂".encode()
+        assert hub.hub_copy(0, data)
+        assert read(phone) == bytes([7, 1]) + data
+        assert not hub.hub_copy(0, b"x" * 65537)
+        payload = base64.b64encode(b"x" * 65536)
+        phone.sendall(b"clip:" + payload[:1234])
+        hub.hub_tick()
+        phone.sendall(payload[1234:] + b"\n")
+        wait_for(lambda: received == [payload])
+        assert hub.hub_sync(0, 0)
+        assert read(phone) == bytes([6, 1, 0])
+        assert hub.hub_literal(0, 1)
+        for char in b"test42":
+            peer.sendall(frame(b"DKDN" + struct.pack(">HHH", char, 0, 1)))
+            peer.sendall(frame(b"DKUP" + struct.pack(">HHH", 0, 0, 1)))
+            assert read(phone) == bytes([2, 1, 1]) + bytes(8)
+        for _ in range(3):
+            assert read(phone)[0] == 2
+        assert read(phone) == bytes([5, 1]) + b"test42"
+        phone.sendall(b"paste:ok\n")
+        wait_for(lambda: "粘贴" in hub.hub_log().decode())
+        hub.hub_clear()
+        assert hub.hub_literal(0, 0)
         peer.sendall(frame(b"DKDN" + struct.pack(">HHH", 97, 0, 1)))
         assert read(phone) == bytes([2, 1, 1, 0, 0, 4, 0, 0, 0, 0, 0])
         text = "你好🙂\nAA".encode()
@@ -135,6 +171,7 @@ esac
     # Re-open the same settings with a fresh process, in a different discovery order.
     import subprocess
     subprocess.run([sys.executable, "-c", """
+import base64
 import ctypes as c, sys
 hub = c.CDLL(sys.argv[1])
 root = sys.argv[2].encode()

@@ -46,6 +46,14 @@ void hub_enable(int row, int enabled);
 int hub_adjust(int row, int width, int height, double speed);
 int hub_send(int row, const char *text);
 void hub_request_clipboard(void (*request)(const char *id));
+// Opt-in for a single connected ADB session. No text is persisted.
+void hub_clip_receive(void (*receive)(const char *base64));
+int hub_sync(int row, int enabled);
+int hub_sync_row(void);
+int hub_copy(int row, const char *text);
+int hub_literal(int row, int enabled);
+int hub_aligned(int row);
+int hub_literal_enabled(int row);
 void hub_clipboard(const char *(*readText)(void));
 void hub_ble(const char *id, int connected,
              void (*send)(const char *, const uint8_t *, int));

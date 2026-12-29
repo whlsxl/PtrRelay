@@ -25,6 +25,8 @@ jobs:
         run: |
           brew install libusb libuv pkg-config
           bash native/macos/build.sh
+          swiftc -module-cache-path build/native/cache native/macos/ClipboardRelay.swift native/tests/clipboard.swift -o build/native/clipboard-test
+          build/native/clipboard-test
       - if: runner.os == 'Windows'
         run: |
           vcpkg install libuv:x64-windows libusb:x64-windows

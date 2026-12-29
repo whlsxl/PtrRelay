@@ -33,6 +33,7 @@ public final class PtrRelay {
     }
 
     // app_process has no Activity. Unsupported system versions keep manual sizing.
+    private static volatile DisplayMetrics metrics;
     private static String display() {
         try {
             Class<?> manager = Class.forName("android.hardware.display.DisplayManagerGlobal");
@@ -40,53 +41,251 @@ public final class PtrRelay {
             Display screen = (Display) manager.getMethod("getRealDisplay", int.class).invoke(service, 0);
             DisplayMetrics m = new DisplayMetrics();
             screen.getRealMetrics(m);
+            DisplayMetrics old = metrics;
+            if (old == null || old.widthPixels != m.widthPixels ||
+                    old.heightPixels != m.heightPixels || old.densityDpi != m.densityDpi)
+                metrics = m;
             return "display:" + m.widthPixels + " " + m.heightPixels + " " + m.densityDpi;
         } catch (Exception unavailable) {
             return null;
         }
     }
 
-    private static boolean paste(byte[] bytes) {
-        try {
-            Class<?> services = Class.forName("android.os.ServiceManager");
-            Object token = services.getMethod("getService", String.class).invoke(null, "clipboard");
-            Class<?> stub = Class.forName("android.content.IClipboard$Stub");
-            Object api = stub.getMethod("asInterface", IBinder.class).invoke(null, token);
-            for (Method setter : Class.forName("android.content.IClipboard").getMethods()) {
-                if (!"setPrimaryClip".equals(setter.getName())) continue;
-                Class<?>[] signature = setter.getParameterTypes();
-                Object[] params = new Object[signature.length];
-                params[0] = ClipData.newPlainText("PtrRelay", new String(bytes, StandardCharsets.UTF_8));
-                params[1] = "com.android.shell";
-                for (int i = 2; i < signature.length; ++i) {
-                    if (signature[i] == Integer.TYPE) params[i] = 0;
-                    else if (signature[i] == Boolean.TYPE) params[i] = false;
-                    else if (signature[i] != String.class) return false;
-                }
-                setter.invoke(api, params);
-                return new ProcessBuilder("/system/bin/input", "keyevent", "279").start().waitFor() == 0;
+    private static Object service(String name, String iface) throws Exception {
+        Object token = Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String.class).invoke(null, name);
+        return Class.forName(iface + "$Stub").getMethod("asInterface", IBinder.class)
+                .invoke(null, token);
+    }
+
+    private static final class Clips {
+        private final java.util.Map<String, Method> methods = new java.util.HashMap<>();
+        private Object api;
+        private long last;
+        private boolean watching;
+        private Object window;
+        private Method locked;
+
+        private boolean unlocked() throws Exception {
+            if (window == null) {
+                window = service("window", "android.view.IWindowManager");
+                locked = Class.forName("android.view.IWindowManager").getMethod("isKeyguardLocked");
             }
-        } catch (Exception unavailable) {
-            // Clipboard data and framework exceptions must stay off the wire.
+            return Boolean.FALSE.equals(locked.invoke(window));
         }
-        return false;
+
+        private Object call(String name, ClipData value) throws Exception {
+            if (api == null) {
+                api = service("clipboard", "android.content.IClipboard");
+                for (Method m : Class.forName("android.content.IClipboard").getMethods())
+                    methods.put(m.getName(), m);
+            }
+            Method method = methods.get(name);
+            Class<?>[] types = method.getParameterTypes();
+            Object[] params = new Object[types.length];
+            int i = 0;
+            if (value != null) params[i++] = value;
+            params[i++] = "com.android.shell";
+            for (; i < types.length; i++) {
+                if (types[i] == Integer.TYPE) params[i] = 0;
+                else if (types[i] == Boolean.TYPE) params[i] = false;
+                else if (types[i] != String.class) throw new IOException();
+            }
+            return method.invoke(api, params);
+        }
+
+        synchronized boolean write(byte[] bytes, boolean paste) {
+            if (bytes.length == 0 || bytes.length > 65536 || (!paste && !watching)) return false;
+            try {
+                if (!unlocked()) return false;
+                String text = new String(bytes, StandardCharsets.UTF_8);
+                call("setPrimaryClip", ClipData.newPlainText("PtrRelay", text));
+                return !paste || new ProcessBuilder("/system/bin/input", "keyevent", "279")
+                        .start().waitFor() == 0;
+            } catch (Exception unsupported) {
+                return false;
+            }
+        }
+
+        synchronized void watch(boolean on, PrintWriter replies) {
+            watching = on;
+            last = -1;
+            poll(replies);
+        }
+
+        synchronized void poll(PrintWriter replies) {
+            if (!watching) return;
+            try {
+                if (!unlocked()) {
+                    last = -1;
+                    return;
+                }
+                android.content.ClipDescription desc =
+                        (android.content.ClipDescription) call("getPrimaryClipDescription", null);
+                long stamp = desc == null ? 0 : desc.getTimestamp();
+                long previous = last;
+                last = stamp;
+                if (previous < 0 || previous == stamp || desc == null ||
+                    "PtrRelay".equals(desc.getLabel()) || !desc.hasMimeType("text/plain") ||
+                    (desc.getExtras() != null && desc.getExtras().getBoolean(
+                            "android.content.extra.IS_SENSITIVE"))) return;
+                ClipData data = (ClipData) call("getPrimaryClip", null);
+                if (data == null || data.getItemCount() != 1 ||
+                        data.getDescription().getTimestamp() != stamp) return;
+                CharSequence raw = data.getItemAt(0).getText();
+                if (raw == null || raw.length() == 0 || raw.length() > 65536) return;
+                byte[] payload = raw.toString().getBytes(StandardCharsets.UTF_8);
+                if (payload.length <= 65536)
+                    replies.println("clip:" + android.util.Base64.encodeToString(
+                            payload, android.util.Base64.NO_WRAP));
+            } catch (Exception denied) {
+                watching = false;
+                replies.println("clip-error");
+            }
+        }
+    }
+
+    // Only the system cursor on the primary display is queried. Keep ordinary
+    // UHID motion if the platform lacks cursor feedback or it is unavailable.
+    private static final class Cursor {
+        private Object input;
+        private Method position;
+        private DisplayMetrics display;
+        private double aimX, aimY, sx, sy, gain;
+        private int previousX, previousY;
+        private float fromX, fromY;
+
+        Cursor() {
+            try {
+                input = service("input", "android.hardware.input.IInputManager");
+                position = Class.forName("android.hardware.input.IInputManager")
+                        .getMethod("getCursorPositionInLogicalDisplay", int.class);
+            } catch (Exception unavailable) {
+                position = null;
+            }
+        }
+
+        private android.graphics.PointF read() {
+            try {
+                return (android.graphics.PointF) position.invoke(input, 0);
+            } catch (Exception unsupported) {
+                position = null;
+                return null;
+            }
+        }
+
+        boolean align(FileDescriptor fd, byte[] body) throws Exception {
+            display = null;
+            DisplayMetrics m = metrics;
+            if (m == null || fd == null || body.length != 8 || position == null) return false;
+            ByteBuffer packet = ByteBuffer.wrap(body);
+            int x = packet.getShort() & 65535, y = packet.getShort() & 65535;
+            int w = packet.getShort() & 65535, h = packet.getShort() & 65535;
+            if (w < 2 || h < 2 || x >= w || y >= h) return false;
+            int tx = Math.round(x * (m.widthPixels - 1f) / (w - 1));
+            int ty = Math.round(y * (m.heightPixels - 1f) / (h - 1));
+            android.graphics.PointF point = read();
+            if (point == null) return false;
+            gain = Math.max(1., m.densityDpi / 160.);
+            sx = (m.widthPixels - 1.) / (w - 1);
+            sy = (m.heightPixels - 1.) / (h - 1);
+            aimX = tx;
+            aimY = ty;
+            previousX = previousY = 0;
+            long until = android.os.SystemClock.uptimeMillis() + 160;
+            int fineSteps = 0;
+            for (int step = 0; step < 24 && metrics == m; step++) {
+                double dx = tx - point.x, dy = ty - point.y;
+                if (Math.max(Math.abs(dx), Math.abs(dy)) <= 1) break;
+                // A single HID count may cover multiple pixels. Do not oscillate
+                // indefinitely between the two nearest reachable positions.
+                if (Math.max(Math.abs(dx), Math.abs(dy)) < 3 && ++fineSteps > 12) break;
+                if (android.os.SystemClock.uptimeMillis() >= until) break;
+                int mx = step(dx, gain), my = step(dy, gain);
+                byte[] report = event(2, new byte[]{2, 0, (byte) mx, (byte) my, 0});
+                if (Os.write(fd, report, 0, report.length) != report.length) break;
+                Thread.sleep(5);
+                android.graphics.PointF next = read();
+                if (next == null) return false;
+                double ratio = Math.hypot(next.x - point.x, next.y - point.y) / Math.hypot(mx, my);
+                if (ratio > 0) gain = Math.max(1., Math.min(12., ratio));
+                point = next;
+            }
+            if (metrics != m) return false;
+            display = m;
+            gain = Math.max(1., m.densityDpi / 160.);
+            boolean exact = Math.max(Math.abs(tx - point.x), Math.abs(ty - point.y)) <= 1;
+            if (!exact) {
+                aimX = point.x;
+                aimY = point.y;
+            }
+            return exact;
+        }
+
+        // Integrate logical deltas, including the desktop speed preference.
+        // Correct the next HID report from measured travel rather than applying
+        // a second density multiplier on top of Android mouse acceleration.
+        void steer(byte[] b) {
+            if (display == null || display != metrics || b.length != 5 || b[0] != 2 ||
+                    (b[2] == 0 && b[3] == 0)) return;
+            android.graphics.PointF p = read();
+            if (p == null) {
+                display = null;
+                return;
+            }
+            double distance = Math.hypot(previousX, previousY);
+            if (distance >= 1) {
+                double observed = Math.hypot(p.x - fromX, p.y - fromY) / distance;
+                if (observed >= .5 && observed <= 12)
+                    gain = gain * .4 + observed * .6;
+            }
+            aimX = Math.max(0, Math.min(display.widthPixels - 1, aimX + b[2] * sx));
+            aimY = Math.max(0, Math.min(display.heightPixels - 1, aimY + b[3] * sy));
+            fromX = p.x;
+            fromY = p.y;
+            previousX = steerStep(aimX - p.x);
+            previousY = steerStep(aimY - p.y);
+            b[2] = (byte) previousX;
+            b[3] = (byte) previousY;
+        }
+
+        private int steerStep(double pixels) {
+            double n = pixels / gain;
+            // Soften the transition into the accelerated range.
+            if (Math.abs(n) > 16) n = Math.copySign(16 + (Math.abs(n) - 16) * .38, n);
+            return (int) Math.max(-127, Math.min(127, Math.round(n)));
+        }
+
+        private static int step(double error, double gain) {
+            if (Math.abs(error) <= 1) return 0;
+            int magnitude = Math.max(1, Math.min(127, (int)Math.round(Math.abs(error) / gain)));
+            return error < 0 ? -magnitude : magnitude;
+        }
     }
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1 || !args[0].matches("[A-Za-z0-9._:%\\[\\]\\-]+")) return;
+        // ADB may run as root on development builds. Use the shell identity
+        // expected by ClipboardService and retain the ADB supplementary groups.
+        if (Os.getuid() == 0) Os.setuid(2000);
         try (LocalSocket socket = new LocalSocket()) {
             socket.connect(new LocalSocketAddress("ptrrelay", LocalSocketAddress.Namespace.ABSTRACT));
             PrintWriter replies = new PrintWriter(new OutputStreamWriter(
                     socket.getOutputStream(), StandardCharsets.UTF_8), true);
             DataInputStream input = new DataInputStream(socket.getInputStream());
             replies.println("device_id:" + args[0]);
+            Clips clips = new Clips();
+            Cursor cursor = new Cursor();
             String initial = display();
             if (initial != null) replies.println(initial);
             Thread watcher = new Thread(() -> {
                 String previous = initial;
+                int count = 0;
                 try {
                     while (!Thread.currentThread().isInterrupted()) {
-                        Thread.sleep(1500);
+                        Thread.sleep(350);
+                        clips.poll(replies);
+                        if (++count % 4 != 0) continue;
                         String current = display();
                         if (current != null && !current.equals(previous)) {
                             replies.println(current);
@@ -99,7 +298,7 @@ public final class PtrRelay {
                 }
             }, "PtrRelay-display");
             watcher.setDaemon(true);
-            if (initial != null) watcher.start();
+            watcher.start();
             FileDescriptor hid = null;
             try {
                 while (true) {
@@ -110,10 +309,23 @@ public final class PtrRelay {
                     byte[] body = new byte[length - 2];
                     input.readFully(body);
                     if (op == 3 || op == 4) return;
-                    if (op == 5) {
-                        replies.println(paste(body) ? "paste:ok" : "paste:error");
+                    if (op == 8) {
+                        replies.println(cursor.align(hid, body) ? "cursor:ok" : "cursor:relative");
                         continue;
                     }
+                    if (op == 6) {
+                        clips.watch(body.length == 1 && body[0] == 1, replies);
+                        continue;
+                    }
+                    if (op == 7) {
+                        if (!clips.write(body, false)) replies.println("clip-error");
+                        continue;
+                    }
+                    if (op == 5) {
+                        replies.println(clips.write(body, true) ? "paste:ok" : "paste:error");
+                        continue;
+                    }
+                    if (op == 2) cursor.steer(body);
                     byte[] report = event(op, body);
                     if (op == 1 && hid == null)
                         hid = Os.open("/dev/uhid", OsConstants.O_RDWR, 0);

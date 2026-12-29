@@ -124,6 +124,9 @@ struct Device: Identifiable, Equatable {
     row = i
     edge = hub_edge(i)
     state = String(cString: hub_status(i))
+      + (hub_aligned(i) == 1 ? " · 入屏已校准" : "")
+      + (hub_sync_row() == i ? " · 剪贴板同步中" : "")
+      + (hub_literal_enabled(i) == 1 ? " · 英文直输" : "")
     enabled = hub_enabled(i) != 0
     online = hub_online(i) != 0
     ready = hub_ready(i) != 0
@@ -152,6 +155,7 @@ final class Model: ObservableObject {
       forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
     ) { [weak self] _ in self?.updateScreen() }
     hub_clipboard(readPasteboard)
+    hub_clip_receive { ClipboardRelay.shared.receive($0) }
     timer = Timer(timeInterval: 0.008, repeats: true) { [weak self] _ in self?.tick() }
     RunLoop.main.add(timer!, forMode: .common)
     NotificationCenter.default.addObserver(
@@ -165,6 +169,7 @@ final class Model: ObservableObject {
     hub_tick()
     ticks += 1
     if ticks % 20 != 0 { return }
+    ClipboardRelay.shared.poll()
     let rows = (0..<hub_count()).map(Device.init)
     if layoutValid != (hub_layout_valid() != 0) { layoutValid.toggle() }
     if rows != devices { devices = rows }
@@ -182,6 +187,8 @@ struct Detail: View {
   @State private var deviceMM = ""
   @State private var text = ""
   @State private var feedback = ""
+  @State private var sync = false
+  @State private var literal = false
   @State private var speed = 1.0
   @Environment(\.dismiss) var dismiss
   func valid() -> Bool { String(cString: hub_id(device.row)) == device.id }
@@ -208,7 +215,17 @@ struct Detail: View {
       Text("量取屏幕长边，不含边框。0 使用逻辑尺寸，主屏参数全局生效。")
         .font(.caption).foregroundStyle(.secondary)
       if device.id.hasPrefix("ADB ") {
-        Text("发送到 Android · 将覆盖设备剪贴板")
+        Toggle("双向同步纯文本剪贴板", isOn: Binding(get: { sync }, set: { on in
+          if valid() && ClipboardRelay.shared.enable(device.row, on) { sync = on }
+          else { feedback = "请先连接 Android 设备" }
+        }))
+        Toggle("英文直输 · 避免平板中文输入法改写字母", isOn: Binding(get: { literal }, set: { on in
+          if valid() && hub_literal(device.row, on ? 1 : 0) == 1 { literal = on }
+          else { feedback = "请先连接 Android 设备" }
+        }))
+        Text("开关即时生效，断开后关闭。直输和发送会覆盖平板剪贴板，请勿用于密码。")
+          .font(.caption).foregroundStyle(.secondary)
+        Text("在 Mac 上用中文输入法完成选词，再发送到 Android")
         TextEditor(text: $text).frame(height: 100).border(Color.secondary.opacity(0.3))
         HStack {
           Text("\(text.utf8.count) / 65536 字节")
@@ -238,6 +255,8 @@ struct Detail: View {
         }.keyboardShortcut(.defaultAction)
       }
     }.padding(24).frame(width: 460).onAppear {
+      sync = hub_sync_row() == device.row
+      literal = hub_literal_enabled(device.row) == 1
       width = String(hub_width(device.row))
       height = String(hub_height(device.row))
       speed = hub_speed(device.row)
