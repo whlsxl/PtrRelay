@@ -174,17 +174,38 @@ public final class PtrRelay {
             }
         }
 
-        boolean align(FileDescriptor fd, byte[] body) throws Exception {
+        private void move(FileDescriptor fd, int x, int y) throws Exception {
+            byte[] report = event(2, new byte[]{2, 0, (byte)x, (byte)y, 0});
+            if (Os.write(fd, report, 0, report.length) != report.length)
+                throw new IOException("Incomplete mouse report");
+        }
+
+        boolean align(FileDescriptor fd, byte[] body, DataInputStream stream) throws Exception {
             display = null;
             DisplayMetrics m = metrics;
-            if (m == null || fd == null || body.length != 8 || position == null) return false;
+            if (m == null || fd == null || body.length != 8) return false;
             ByteBuffer packet = ByteBuffer.wrap(body);
             int x = packet.getShort() & 65535, y = packet.getShort() & 65535;
             int w = packet.getShort() & 65535, h = packet.getShort() & 65535;
             if (w < 2 || h < 2 || x >= w || y >= h) return false;
             int tx = Math.round(x * (m.widthPixels - 1f) / (w - 1));
             int ty = Math.round(y * (m.heightPixels - 1f) / (h - 1));
-            android.graphics.PointF point = read();
+            int edgeX = x == 0 ? -127 : x == w - 1 ? 127 : 0;
+            int edgeY = y == 0 ? -127 : y == h - 1 ? 127 : 0;
+            // The pointer may be hidden or uninitialized after leaving the tablet.
+            // Wake it toward the entry edge, never toward the middle.
+            android.graphics.PointF point = position == null ? null : read();
+            if ((edgeX | edgeY) != 0) {
+                for (int i = 0; i < 6; ++i) move(fd, edgeX, edgeY);
+                Thread.sleep(4);
+                point = position == null ? null : read();
+                if (point == null) {
+                    int span = edgeX != 0 ? m.widthPixels : m.heightPixels;
+                    for (int i = 6; i < Math.min(64, span / 127 + 1); ++i)
+                        move(fd, edgeX, edgeY);
+                    return false;
+                }
+            }
             if (point == null) return false;
             gain = Math.max(1., m.densityDpi / 160.);
             sx = (m.widthPixels - 1.) / (w - 1);
@@ -192,7 +213,7 @@ public final class PtrRelay {
             aimX = tx;
             aimY = ty;
             previousX = previousY = 0;
-            long until = android.os.SystemClock.uptimeMillis() + 160;
+            long until = android.os.SystemClock.uptimeMillis() + 85;
             int fineSteps = 0;
             for (int step = 0; step < 24 && metrics == m; step++) {
                 double dx = tx - point.x, dy = ty - point.y;
@@ -200,11 +221,11 @@ public final class PtrRelay {
                 // A single HID count may cover multiple pixels. Do not oscillate
                 // indefinitely between the two nearest reachable positions.
                 if (Math.max(Math.abs(dx), Math.abs(dy)) < 3 && ++fineSteps > 12) break;
-                if (android.os.SystemClock.uptimeMillis() >= until) break;
+                if (android.os.SystemClock.uptimeMillis() >= until ||
+                        (step >= 4 && stream.available() > 0)) break;
                 int mx = step(dx, gain), my = step(dy, gain);
-                byte[] report = event(2, new byte[]{2, 0, (byte) mx, (byte) my, 0});
-                if (Os.write(fd, report, 0, report.length) != report.length) break;
-                Thread.sleep(5);
+                move(fd, mx, my);
+                Thread.sleep(3);
                 android.graphics.PointF next = read();
                 if (next == null) return false;
                 double ratio = Math.hypot(next.x - point.x, next.y - point.y) / Math.hypot(mx, my);
@@ -243,8 +264,12 @@ public final class PtrRelay {
             aimY = Math.max(0, Math.min(display.heightPixels - 1, aimY + b[3] * sy));
             fromX = p.x;
             fromY = p.y;
-            previousX = steerStep(aimX - p.x);
-            previousY = steerStep(aimY - p.y);
+            // Delayed feedback must not make the cursor travel backwards.
+            // Discard the old target on an actual direction change.
+            if (b[2] * previousX < 0) aimX = Math.max(0, Math.min(display.widthPixels-1, p.x+b[2]*sx));
+            if (b[3] * previousY < 0) aimY = Math.max(0, Math.min(display.heightPixels-1, p.y+b[3]*sy));
+            previousX = (aimX - p.x) * b[2] > 0 ? steerStep(aimX - p.x) : 0;
+            previousY = (aimY - p.y) * b[3] > 0 ? steerStep(aimY - p.y) : 0;
             b[2] = (byte) previousX;
             b[3] = (byte) previousY;
         }
@@ -272,12 +297,13 @@ public final class PtrRelay {
             socket.connect(new LocalSocketAddress("ptrrelay", LocalSocketAddress.Namespace.ABSTRACT));
             PrintWriter replies = new PrintWriter(new OutputStreamWriter(
                     socket.getOutputStream(), StandardCharsets.UTF_8), true);
-            DataInputStream input = new DataInputStream(socket.getInputStream());
+            DataInputStream input = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 16384));
             replies.println("device_id:" + args[0]);
             Clips clips = new Clips();
             Cursor cursor = new Cursor();
             String initial = display();
             if (initial != null) replies.println(initial);
+            replies.println("pong");
             Thread watcher = new Thread(() -> {
                 String previous = initial;
                 int count = 0;
@@ -300,6 +326,7 @@ public final class PtrRelay {
             watcher.setDaemon(true);
             watcher.start();
             FileDescriptor hid = null;
+            long releaseSpaceAt = 0;
             try {
                 while (true) {
                     int length = input.readInt();
@@ -309,8 +336,12 @@ public final class PtrRelay {
                     byte[] body = new byte[length - 2];
                     input.readFully(body);
                     if (op == 3 || op == 4) return;
+                    if (op == 9) {
+                        replies.println("pong");
+                        continue;
+                    }
                     if (op == 8) {
-                        replies.println(cursor.align(hid, body) ? "cursor:ok" : "cursor:relative");
+                        replies.println(cursor.align(hid, body, input) ? "cursor:ok" : "cursor:relative");
                         continue;
                     }
                     if (op == 6) {
@@ -325,7 +356,40 @@ public final class PtrRelay {
                         replies.println(clips.write(body, true) ? "paste:ok" : "paste:error");
                         continue;
                     }
-                    if (op == 2) cursor.steer(body);
+                    if (op == 2 && body.length == 5 && body[0] == 2 && body[1] == 0 &&
+                            body[4] == 0 && (body[2] != 0 || body[3] != 0)) {
+                        // Merge only adjacent, complete, button-free mouse moves.
+                        // Never read ahead across a key, wheel, release or click.
+                        for (int i = 0; i < 24 && input.available() >= 11; ++i) {
+                            input.mark(11);
+                            if (input.readInt() != 7 || input.readUnsignedByte() != 2 ||
+                                    input.readUnsignedByte() != 1 || input.readUnsignedByte() != 2 ||
+                                    input.readUnsignedByte() != 0) {
+                                input.reset();
+                                break;
+                            }
+                            int dx = input.readByte(), dy = input.readByte();
+                            int nx = body[2] + dx, ny = body[3] + dy;
+                            if (input.readByte() != 0 || (dx == 0 && dy == 0) ||
+                                    Math.abs(nx) > 127 || Math.abs(ny) > 127) {
+                                input.reset();
+                                break;
+                            }
+                            body[2] = (byte)nx;
+                            body[3] = (byte)ny;
+                        }
+                        cursor.steer(body);
+                    }
+                    // Two reports from one ADB burst can have the same Android
+                    // event time. Keep a short local gap before releasing space
+                    // so the IME can dispatch the down event first.
+                    if (op == 2 && body.length == 9 && body[0] == 1) {
+                        boolean space = false;
+                        for (int i = 3; i < 9; i++) space |= body[i] == 44;
+                        long now = android.os.SystemClock.uptimeMillis();
+                        if (!space && releaseSpaceAt > now) Thread.sleep(releaseSpaceAt - now);
+                        releaseSpaceAt = space ? now + 12 : 0;
+                    }
                     byte[] report = event(op, body);
                     if (op == 1 && hid == null)
                         hid = Os.open("/dev/uhid", OsConstants.O_RDWR, 0);

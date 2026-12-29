@@ -81,6 +81,7 @@ struct Input {
   // Synergy on macOS may send key ID zero on release. Match the physical
   // button from key-down even if modifiers or keyboard layout changed.
   std::map<int, int> held;
+  bool tapSpace = false;
   std::function<void(Bytes)> send;
   std::function<void()> paste;
   void keyboard(int mods) {
@@ -158,6 +159,9 @@ struct Input {
       if (wheel)
         send(bytes(
             {2, buttons, 0, 0, (wheel > 0 ? -1 : 1) * (invert ? -1 : 1)}));
+    } else if (op == "DKRP" && tapSpace && a == ' ') {
+      // Repeat only when the desktop explicitly requests it.
+      event("DKDN" + b.substr(4, 4), speed, invert);
     } else if (op == "DKDN" || op == "DKUP") {
       bool down = op == "DKDN", shift = false;
       if (a == 57519 || a == 57518 || a == 57523) {
@@ -180,8 +184,15 @@ struct Input {
         held[id] = k;
       else
         held.erase(id);
-      keyboard(((c & 2) ? 1 : 0) | ((c & 1) || shift ? 2 : 0) | (c & 4) |
-               ((c & 16) ? 8 : 0));
+      int mods = ((c & 2) ? 1 : 0) | ((c & 1) || shift ? 2 : 0) | (c & 4) |
+                 ((c & 16) ? 8 : 0);
+      keyboard(mods);
+      // An IME can consume key-up during candidate selection. Never leave
+      // space held on the tablet waiting for a second network packet.
+      if (tapSpace && down && k == 44) {
+        held.erase(id);
+        keyboard(mods);
+      }
     }
   }
 };

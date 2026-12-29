@@ -88,6 +88,15 @@ int main() {
   input.event("DKDN" + word('a') + word(0), 1, false);
   input.event("DKUP" + word('a') + word(0), 1, false);
   CHECK(packets.back()[3] == 0);
+  input.tapSpace = true;
+  packets.clear();
+  input.event("DKDN" + word(' ') + word(0) + word(50), 1, false);
+  CHECK(packets.size() == 2 && packets[0][3] == 44 && packets[1][3] == 0);
+  CHECK(input.held.empty());
+  input.event("DKRP" + word(' ') + word(0) + word(1) + word(50), 1, false);
+  CHECK(packets.size() == 4 && packets[3][3] == 0);
+  input.event("DKUP" + word(0) + word(0) + word(50), 1, false);
+  CHECK(input.held.empty());
   bool pasted = false;
   input.paste = [&] { pasted = true; };
   input.event("DKDN" + word('v') + word(2), 1, false);

@@ -16,6 +16,7 @@ const char *hub_log(void);
 void hub_clear(void);
 int hub_count(void);
 const char *hub_id(int row);
+const char *hub_name(int row);
 const char *hub_status(int row);
 int hub_edge(int row);
 int hub_enabled(int row);

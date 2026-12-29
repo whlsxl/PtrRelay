@@ -30,6 +30,8 @@ struct TCP {
       lost();
   }
   void read() {
+    // Apply after accept/connect as well, once the OS socket exists.
+    uv_tcp_nodelay(&socket, 1);
     int rc = uv_read_start((uv_stream_t *)&socket, allocate,
                            [](uv_stream_t *s, ssize_t n, const uv_buf_t *b) {
                              auto self = static_cast<TCP *>(s->data);
@@ -164,11 +166,14 @@ struct Child {
     stopTimer = new uv_timer_t{};
     uv_timer_init(&loop, stopTimer);
     stopTimer->data = this;
-    uv_timer_start(stopTimer, [](uv_timer_t *timer) {
-      auto child = static_cast<Child *>(timer->data);
-      if (!child->ended)
-        uv_process_kill(&child->process, SIGKILL);
-    }, 600, 0);
+    uv_timer_start(
+        stopTimer,
+        [](uv_timer_t *timer) {
+          auto child = static_cast<Child *>(timer->data);
+          if (!child->ended)
+            uv_process_kill(&child->process, SIGKILL);
+        },
+        600, 0);
 #endif
   }
 };

@@ -128,8 +128,8 @@ void refresh() {
   for (int e = 0; e < 4; ++e) {
     ShowWindow(controls[30 + e], e < hub_count() ? SW_SHOW : SW_HIDE);
     if (e < hub_count())
-      set(30 + e, L"#" + to_wstring(hub_edge(e) + 1) + L"  " + wide(hub_id(e)) +
-                      L"  ·  " + wide(hub_status(e)));
+      set(30 + e, L"#" + to_wstring(hub_edge(e) + 1) + L"  " +
+                      wide(hub_name(e)) + L"  ·  " + wide(hub_status(e)));
   }
   int r = current();
   set(50, r < 0 ? L"选择设备查看属性" : wide(selected));
@@ -179,9 +179,11 @@ void paintBoard(HWND h) {
                                              : RGB(85, 92, 165));
       RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
       auto caption = t.row < 0 ? to_wstring(hostW) + L" × " + to_wstring(hostH)
-                               : L"#" + to_wstring(t.number);
+                               : L"#" + to_wstring(t.number) + L" " +
+                                     wide(hub_name(t.row));
       DrawTextW(dc, caption.c_str(), -1, &rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX |
+                    DT_END_ELLIPSIS);
     }
   BitBlt(screen, 0, 0, area.right, area.bottom, dc, 0, 0, SRCCOPY);
   SelectObject(dc, oldPen);

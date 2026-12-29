@@ -13,6 +13,7 @@ if not hub.hub_test_adb_only():
     raise RuntimeError("Use test.sh to build the isolated test library")
 hub.hub_log.restype = c.c_char_p
 hub.hub_id.restype = c.c_char_p
+hub.hub_name.restype = c.c_char_p
 hub.hub_status.restype = c.c_char_p
 
 
@@ -54,7 +55,7 @@ with tempfile.TemporaryDirectory() as root, socket.socket() as server, socket.so
     adb.write_text("""#!/bin/sh
 case "$1" in
  devices) printf 'List of devices attached\\nsim\\tdevice\\nlocked\\tunauthorized\\n' ;;
- -s) if [ "$3" = shell ]; then touch "$(dirname "$0")/ready"; sleep 2; fi ;;
+ -s) if [ "$4" = settings ]; then echo "Test Pad"; elif [ "$3" = shell ]; then touch "$(dirname "$0")/ready"; sleep 2; fi ;;
 esac
 """)
     adb.chmod(0o700)
@@ -74,6 +75,7 @@ esac
     hub.hub_start(1)
     wait_for(lambda: (Path(root) / "ready").exists())
     assert hub.hub_count() == 2 and "授权" in hub.hub_status(1).decode()
+    assert hub.hub_name(0) == b"Test Pad"
     phone.connect(("127.0.0.1", port))
     phone.setblocking(False)
     phone.sendall(b"device_id:sim\ndisplay:1080 2400 400\ndisplay:1 2 0\n")
@@ -105,6 +107,19 @@ esac
         assert read(phone) == bytes([8, 1]) + struct.pack(">HHHH", 0, 240, 432, 960)
         phone.sendall(b"cursor:ok\n")
         wait_for(lambda: hub.hub_aligned(0))
+        peer.sendall(frame(b"DMMV" + struct.pack(">HH", 10, 240)) +
+                     frame(b"DMMV" + struct.pack(">HH", 20, 240)) +
+                     frame(b"DMDN" + bytes([1])))
+        dx = 0
+        while True:
+            motion = read(phone)
+            assert motion[:3] == bytes([2, 1, 2])
+            if motion[3]:
+                break
+            dx += motion[4]
+        assert dx == 20
+        peer.sendall(frame(b"DMUP" + bytes([1])))
+        assert read(phone)[3] == 0
         assert not received
         assert hub.hub_sync(0, 1) and hub.hub_sync_row() == 0
         assert read(phone) == bytes([6, 1, 1])
@@ -150,7 +165,7 @@ esac
     hub.hub_start(0)
     # A harmless local process exercises service reload with no OS input capture.
     service = Path(root) / "synergy-server"
-    service.write_text("#!/bin/sh\ntrap '' TERM\nexec sleep 30\n")
+    service.write_text("#!/bin/sh\ntrap '' TERM HUP\nexec sleep 30\n")
     service.chmod(0o700)
     hub.hub_set(b"host", b"")
     hub.hub_display(1920, 1080)

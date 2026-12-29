@@ -103,10 +103,13 @@ void paint(GtkDrawingArea *, cairo_t *cr, int w, int h, gpointer) {
       else
         cairo_set_source_rgb(cr, 0.33, 0.36, 0.65);
       cairo_paint(cr);
-      auto caption = t.row < 0
-                         ? std::to_string(hostW) + " × " + std::to_string(hostH)
-                         : "#" + std::to_string(t.number);
+      auto caption =
+          t.row < 0 ? std::to_string(hostW) + " × " + std::to_string(hostH)
+                    : "#" + std::to_string(t.number) + " " + hub_name(t.row);
       auto layout = gtk_widget_create_pango_layout(drawing, caption.c_str());
+      pango_layout_set_width(layout, int(t.width * PANGO_SCALE));
+      pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+      pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
       int tw, th;
       pango_layout_get_pixel_size(layout, &tw, &th);
       cairo_move_to(cr, t.x + (t.width - tw) / 2, t.y + (t.height - th) / 2);
@@ -165,7 +168,7 @@ void refresh() {
     if (i < hub_count())
       gtk_button_set_label(GTK_BUTTON(items[i]),
                            ("#" + std::to_string(hub_edge(i) + 1) + "  " +
-                            hub_id(i) + "  ·  " + hub_status(i))
+                            hub_name(i) + "  ·  " + hub_status(i))
                                .c_str());
   }
   auto r = current();

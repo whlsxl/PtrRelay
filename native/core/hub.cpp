@@ -25,7 +25,7 @@ bool reloading = false;
 string currentLinks;
 void startServer();
 TCP *listener = nullptr;
-uint64_t nextScan = 0, nextLayoutCheck = 0;
+uint64_t nextScan = 0, nextLayoutCheck = 0, serverStarted = 0;
 int epoch = 0;
 const char *(*clipboard)() = nullptr;
 void (*asyncClipboard)(const char *) = nullptr;
@@ -46,6 +46,15 @@ void (*receiveClip)(const char *) = nullptr;
 struct Device {
   bool syncing = false, literal = false;
   bool aligned = false;
+  uint64_t pingAt = 0, lastReply = 0;
+  bool heartbeat = false;
+  Bytes lastMove;
+  void flushMove() {
+    if (!lastMove.empty()) {
+      input.event(lastMove, speed, false);
+      lastMove.clear();
+    }
+  }
   string pendingText;
   uint64_t flushAt = 0;
   void sync(bool on) {
@@ -77,7 +86,7 @@ struct Device {
     flushAt = now() + 160;
     return true;
   }
-  string id, state = "等待设备", error;
+  string id, name, state = "等待设备", error;
   int edge = 0, width = 800, height = 800, delay = 1;
   int side = -1, offset = 0, mm = 0;
   string anchor;
@@ -85,6 +94,8 @@ struct Device {
   double speed = 1;
   bool enabled = true, ready = false, online = false, opening = false;
   uint64_t retry = 0, deadline = 0, attempt = 0, pasting = 0;
+  int failures = 0;
+  uint64_t adbRetry = 0;
   TCP *peer = nullptr, *phone = nullptr;
   libusb_device_handle *usb = nullptr;
   void (*ble)(const char *, const uint8_t *, int) = nullptr;
@@ -123,6 +134,7 @@ struct Device {
     return 1;
   }
   void stop() {
+    lastMove.clear();
     pendingText.clear();
     if (ready)
       input.reset();
@@ -138,6 +150,7 @@ struct Device {
   }
   void detach() {
     sync(false);
+    heartbeat = input.tapSpace = false;
     literal = false;
     aligned = false;
     stop();
@@ -180,6 +193,15 @@ struct Device {
     } else if (op == "CBYE" || op[0] == 'E')
       peer->close();
     else if (ready) {
+      // Keep only the newest absolute position per event-loop turn.
+      // A button/key boundary always flushes the preceding motion first.
+      if (phone && op == "DMMV" && b.size() >= 8 && !input.buttons) {
+        lastMove = b;
+        return;
+      }
+      flushMove();
+      if (literal && op == "DKRP")
+        return;
       if (compose(b))
         return;
       if (op == "COUT" || op == "DMDN" || op == "DKDN") {
@@ -188,12 +210,34 @@ struct Device {
       }
       if (op == "CINN" && phone && b.size() >= 8 && !input.buttons) {
         aligned = false;
-        phone->send(command(8, b.substr(4, 4) + word(width) + word(height)));
+        int x = std::min(width - 1, u16(b, 4)),
+            y = std::min(height - 1, u16(b, 6));
+        // Snap the crossed axis, retaining the coordinate along the seam.
+        // An explicit edge takes precedence over the saved dock on chained
+        // layouts.
+        if (prefs["host"].empty() && x > 0 && x < width - 1 && y > 0 &&
+            y < height - 1) {
+          int face = side < 0 ? edge : side;
+          if (face < 2)
+            x = face == 0 ? width - 1 : 0;
+          else
+            y = face == 2 ? height - 1 : 0;
+        }
+        phone->send(command(8, word(x) + word(y) + word(width) + word(height)));
       }
       input.event(b, speed, prefs["invert"] == "1");
     }
   }
   void tick() {
+    flushMove();
+    if (phone && heartbeat && now() >= pingAt) {
+      if (now() - lastReply > 8500) {
+        phone->close();
+        return;
+      }
+      phone->send(command(9, {}));
+      pingAt = now() + 2000;
+    }
     if (now() >= flushAt)
       flushText();
     if (pasting && now() > pasting) {
@@ -217,6 +261,7 @@ struct Device {
     peer = new TCP;
     peer->lost = [this] {
       peer = nullptr;
+      lastMove.clear();
       pendingText.clear();
       if (ready)
         input.reset();
@@ -314,6 +359,7 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
       if (d->phone == s) {
         d->phone = nullptr;
         d->detach();
+        nextScan = now() + 250;
       }
   };
   s->receive = [s, data = string(),
@@ -339,13 +385,19 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
           return;
         }
         d->phone = s;
+        d->input.tapSpace = true;
+        d->failures = 0;
+        d->adbRetry = 0;
         pending.erase(s);
         d->opening = false;
         d->online = true;
         d->error.clear();
         s->send(command(1, mapBytes()));
       } else if (auto d = find(id)) {
-        if (line.rfind("display:", 0) == 0) {
+        if (line == "pong") {
+          d->heartbeat = true;
+          d->lastReply = now();
+        } else if (line.rfind("display:", 0) == 0) {
           int w, h, dpi;
           std::istringstream dims(line.substr(8));
           if ((dims >> w >> h >> dpi) && w > 0 && h > 0 && w <= 32767 &&
@@ -408,6 +460,9 @@ void setupADB(string serial, int step, int generation) {
     return;
   string jar = "PtrRelay.jar";
   std::vector<string> args = {adb, "-s", serial};
+  if (step == -1)
+    args.insert(args.end(),
+                {"shell", "settings", "get", "global", "device_name"});
   if (step == 0)
     args.insert(args.end(), {"push", base + "/" + jar, "/data/local/tmp/"});
   if (step == 1)
@@ -416,15 +471,30 @@ void setupADB(string serial, int step, int generation) {
   if (step == 2)
     args.insert(args.end(), {"shell", "CLASSPATH=/data/local/tmp/" + jar,
                              "app_process", "/", "PtrRelay", serial});
-  Child::start(args, [serial, step, generation](int status, string) {
+  Child::start(args, [serial, step, generation,
+                      token = d->attempt](int status, string output) {
     if (generation != epoch)
       return;
     auto d = find("ADB " + serial);
-    if (!d || !d->opening)
+    if (!d || !d->opening || d->attempt != token)
       return;
+    if (step == -1) {
+      auto end = output.find_first_of("\r\n");
+      if (end != string::npos)
+        output.resize(end);
+      if (!status && !output.empty() && output != "null" &&
+          output.size() < 256 &&
+          std::none_of(output.begin(), output.end(),
+                       [](unsigned char c) { return c < 32; }))
+        d->name = output;
+      setupADB(serial, 0, generation);
+      return;
+    }
     if (status || step == 2) {
       d->opening = false;
-      d->fail("ADB 服务启动失败，请检查调试授权");
+      d->adbRetry = now() + (1000u << std::min(d->failures++, 4));
+      nextScan = std::min(nextScan, d->adbRetry);
+      d->fail("ADB 服务启动失败，将自动重试");
     } else
       setupADB(serial, step + 1, generation);
   });
@@ -438,7 +508,8 @@ void scanADB() {
   if (scanning || !listenPhone())
     return;
   scanning = true;
-  Child::start({adb, "devices"}, [generation = epoch](int status, string out) {
+  Child::start({adb, "devices", "-l"}, [generation = epoch](int status,
+                                                            string out) {
     if (generation != epoch)
       return;
     scanning = false;
@@ -460,7 +531,8 @@ void scanADB() {
                                 "UVWXYZ0123456789._:-[]%") != string::npos)
         continue;
 #ifndef PTRRELAY_TEST_ADB
-      if (auto only = getenv("PTRRELAY_SERIAL"); only && *only && serial != only)
+      if (auto only = getenv("PTRRELAY_SERIAL");
+          only && *only && serial != only)
         continue;
 #endif
       auto id = "ADB " + serial;
@@ -468,17 +540,26 @@ void scanADB() {
       auto d = add(id);
       if (!d)
         continue;
+      if (d->name.empty()) {
+        string field;
+        while (row >> field)
+          if (field.rfind("model:", 0) == 0) {
+            d->name = field.substr(6);
+            std::replace(d->name.begin(), d->name.end(), '_', ' ');
+          }
+      }
       if (state != "device") {
         d->detach();
         d->state = state == "unauthorized" ? "请在手机上授权调试" : "离线";
         continue;
       }
-      if (!d->phone && d->enabled && (!d->opening || now() > d->attempt)) {
+      if (!d->phone && d->enabled && now() >= d->adbRetry &&
+          (!d->opening || now() > d->attempt)) {
         d->state = "启动 Android 服务";
         d->error.clear();
         d->opening = true;
         d->attempt = now() + 15000;
-        setupADB(serial, 0, generation);
+        setupADB(serial, -1, generation);
       }
     }
     for (auto &d : devices)
@@ -631,6 +712,7 @@ void config() {
 }
 void startServer() {
   config();
+  serverStarted = now();
   server = Child::start({base + "/synergy-server"
 #ifdef _WIN32
                                 ".exe"
@@ -740,7 +822,10 @@ void hub_tick() {
   if (!running)
     return;
   if (now() >= nextScan) {
-    nextScan = now() + 5000;
+    bool missing = std::any_of(devices.begin(), devices.end(), [](auto &d) {
+      return d->enabled && !d->phone && d->id.rfind("ADB ", 0) == 0;
+    });
+    nextScan = now() + (missing ? 1500 : 5000);
     if (prefs["mode"] == "AOA") {
       if (prefs["autoUSB"] == "1")
         scanUSB();
@@ -759,6 +844,16 @@ void hub_tick() {
   if (server && hostWidth && !reloading && now() >= nextLayoutCheck) {
     nextLayoutCheck = now() + 150;
     if (routing() != currentLinks) {
+#if defined(__APPLE__)
+      // The bundled server reloads its configuration on HUP, retaining all
+      // peers. Avoid signalling during startup before handlers have been
+      // installed.
+      if (now() - serverStarted < 1000)
+        return;
+      config();
+      if (!server->ended && uv_process_kill(&server->process, SIGHUP) == 0)
+        return;
+#endif
       reloading = true;
       for (auto &d : devices)
         d->stop();
@@ -792,6 +887,10 @@ void hub_request_clipboard(void (*request)(const char *id)) {
 void hub_clear() { logs.clear(); }
 int hub_count() { return int(devices.size()); }
 const char *hub_id(int r) { return at(r) ? at(r)->id.c_str() : ""; }
+const char *hub_name(int r) {
+  auto d = at(r);
+  return d && !d->name.empty() ? d->name.c_str() : hub_id(r);
+}
 int hub_edge(int r) { return at(r) ? at(r)->edge : -1; }
 int hub_enabled(int r) { return at(r) && at(r)->enabled; }
 int hub_online(int r) { return at(r) && at(r)->online; }
@@ -947,6 +1046,8 @@ void hub_enable(int r, int enabled) {
     d->sync(false);
     d->literal = false;
   }
+  d->adbRetry = 0;
+  d->failures = 0;
   d->enabled = enabled;
   d->error.clear();
   d->save();

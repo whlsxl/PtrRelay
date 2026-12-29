@@ -111,7 +111,7 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
 }
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
-  let id: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
+  let id: String, name: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
   let side: Int32, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat
   init(_ i: Int32) {
     side = hub_side(i)
@@ -121,6 +121,7 @@ struct Device: Identifiable, Equatable {
     width = CGFloat(screen.width)
     height = CGFloat(screen.height)
     id = String(cString: hub_id(i))
+    name = String(cString: hub_name(i))
     row = i
     edge = hub_edge(i)
     state = String(cString: hub_status(i))
@@ -146,6 +147,7 @@ final class Model: ObservableObject {
   @Published var radio = ""
   private var timer: Timer?
   private var ticks = 0
+  private var inputActivity: NSObjectProtocol?
   init() {
     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("PtrRelay")
@@ -154,9 +156,10 @@ final class Model: ObservableObject {
     NotificationCenter.default.addObserver(
       forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
     ) { [weak self] _ in self?.updateScreen() }
+    if CommandLine.arguments.contains("--start"), AXIsProcessTrusted() { hub_start(1) }
     hub_clipboard(readPasteboard)
     hub_clip_receive { ClipboardRelay.shared.receive($0) }
-    timer = Timer(timeInterval: 0.008, repeats: true) { [weak self] _ in self?.tick() }
+    timer = Timer(timeInterval: 0.004, repeats: true) { [weak self] _ in self?.tick() }
     RunLoop.main.add(timer!, forMode: .common)
     NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -168,12 +171,21 @@ final class Model: ObservableObject {
   func tick() {
     hub_tick()
     ticks += 1
-    if ticks % 20 != 0 { return }
+    if ticks % 40 != 0 { return }
     ClipboardRelay.shared.poll()
     let rows = (0..<hub_count()).map(Device.init)
     if layoutValid != (hub_layout_valid() != 0) { layoutValid.toggle() }
     if rows != devices { devices = rows }
     if live != (hub_running() != 0) { live.toggle() }
+    if live && rows.contains(where: { $0.ready }) {
+      if inputActivity == nil {
+        inputActivity = ProcessInfo.processInfo.beginActivity(
+          options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "PtrRelay 键鼠转发")
+      }
+    } else if let token = inputActivity {
+      ProcessInfo.processInfo.endActivity(token)
+      inputActivity = nil
+    }
     let current = String(cString: hub_log())
     if log != current { log = current }
     if radio != Radio.shared.status { radio = Radio.shared.status }
@@ -194,7 +206,7 @@ struct Detail: View {
   func valid() -> Bool { String(cString: hub_id(device.row)) == device.id }
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
-      Text(device.id).font(.title2.bold())
+      Text(device.name).font(.title2.bold())
       HStack {
         Text("逻辑尺寸")
         TextField("宽", text: $width)
@@ -267,6 +279,7 @@ struct Detail: View {
 }
 struct Arrangement: View {
   @ObservedObject var model: Model
+  @State private var snapshot: [Device]?
   @State private var dragging = ""
   @State private var delta = CGSize.zero
   @State private var message = ""
@@ -276,15 +289,21 @@ struct Arrangement: View {
   }
 
   private func drop(_ d: Device, _ point: CGPoint) {
-    defer { dragging = ""; delta = .zero }
+    defer { dragging = ""; delta = .zero; snapshot = nil }
     guard String(cString: hub_id(d.row)) == d.id else { return }
-    message = hub_drop(d.row, point.x, point.y) == 1
-      ? "已保存，正在重新连接输入服务。" : "位置重叠或接缝太短，请换个位置。"
+    guard hypot(delta.width, delta.height) >= 3 else { return }
+    if hub_drop(d.row, point.x, point.y) == 1 {
+      // Publish the snapped geometry before discarding the drag preview.
+      model.devices = (0..<hub_count()).map(Device.init)
+      message = "排列已保存。"
+    } else {
+      message = "位置重叠或接缝太短，请换个位置。"
+    }
   }
 
   var body: some View {
     let screen = model.primary
-    let devices = model.devices.filter { $0.online && $0.enabled }
+    let devices = snapshot ?? model.devices.filter { $0.online && $0.enabled }
     let extent = devices.reduce(CGRect(origin: .zero, size: screen)) { $0.union(rect($1)) }
     VStack(alignment: .leading, spacing: 10) {
       HStack {
@@ -296,10 +315,11 @@ struct Arrangement: View {
         Text("屏幕尺寸或位置冲突，边缘切换已暂停。请还原排列或调整逻辑尺寸。").foregroundColor(.orange)
       }
       GeometryReader { proxy in
-        let k = min(proxy.size.width / (extent.width + screen.width * 0.5),
-                    proxy.size.height / (extent.height + screen.height * 0.7))
-        let ox = proxy.size.width / 2 - extent.midX * k
-        let oy = proxy.size.height / 2 - extent.midY * k
+        let spanX = max(screen.width * 1.35, screen.width/2 - extent.minX, extent.maxX - screen.width/2)
+        let spanY = max(screen.height * 1.22, screen.height/2 - extent.minY, extent.maxY - screen.height/2)
+        let k = min(proxy.size.width / (2.1 * spanX), proxy.size.height / (2.1 * spanY))
+        let ox = (proxy.size.width - screen.width*k) / 2
+        let oy = (proxy.size.height - screen.height*k) / 2
         ZStack(alignment: .topLeading) {
           RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.08))
           VStack(spacing: 5) {
@@ -311,21 +331,30 @@ struct Arrangement: View {
             .clipped().position(x: ox + screen.width*k/2, y: oy + screen.height*k/2)
           ForEach(devices) { d in
             let r = rect(d)
-            Text("#\(d.edge + 1)").font(.headline).foregroundStyle(.white)
+            VStack(spacing: 4) {
+              Text(d.name).font(.headline).lineLimit(1).minimumScaleFactor(0.65)
+              Text("#\(d.edge + 1) · \(Int(d.width)) × \(Int(d.height))").font(.caption).lineLimit(1)
+            }.padding(.horizontal, 5).foregroundStyle(.white)
               .frame(width: d.width*k, height: d.height*k)
               .background(Color.indigo, in: RoundedRectangle(cornerRadius: 6))
               .clipped()
+              .contentShape(Rectangle())
               .position(x: ox + r.midX*k, y: oy + r.midY*k)
               .offset(dragging == d.id ? delta : .zero)
               .zIndex(dragging == d.id ? 2 : 1)
               .help("\(d.id) · \(Int(d.width)) × \(Int(d.height))")
               .gesture(DragGesture(coordinateSpace: .named("screens"))
-                .onChanged { v in dragging = d.id; delta = v.translation }
+                .onChanged { v in
+                  if snapshot == nil { snapshot = devices }
+                  dragging = d.id
+                  delta = v.translation
+                }
                 .onEnded { v in
                   drop(d, CGPoint(x: r.midX + v.translation.width/k, y: r.midY + v.translation.height/k))
                 })
           }
         }.coordinateSpace(name: "screens")
+          .animation(.easeOut(duration: 0.16), value: extent)
       }.frame(height: 300)
       Text(message.isEmpty ? "按逻辑尺寸排列 · 相对鼠标模式下落点为近似值" : message)
         .font(.caption).foregroundStyle(.secondary)
@@ -397,7 +426,7 @@ struct Dashboard: View {
               Divider()
               HStack {
                 VStack(alignment: .leading) {
-                  Text(device.id).lineLimit(1)
+                  Text(device.name).lineLimit(1)
                   Text(device.state).foregroundStyle(.secondary)
                 }
                 Spacer()
