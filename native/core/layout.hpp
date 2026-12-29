@@ -71,53 +71,95 @@ namespace uch::layout {
 struct Dock {
   int side, offset, width, height;
   bool enabled;
+  int anchor = 0; // 0 = host, 1..N = other displays, -1 = missing.
 };
 struct Link {
   int side, start, end, targetStart, targetEnd;
+  size_t to;
 };
-inline std::optional<std::vector<Link>> links(int w, int h,
-                                              const std::vector<Dock> &docks) {
-  std::vector<Link> result;
-  for (const auto &d : docks) {
-    if (!d.enabled) {
-      result.push_back({-1, 0, 0, 0, 0});
-      continue;
-    }
-    const int source = d.side < 2 ? h : w;
-    const int target = d.side < 2 ? d.height : d.width;
-    if (d.side < 0 || d.side > 3 || source <= 0 || target <= 0 ||
-        d.offset <= -target || d.offset >= source)
-      return {};
-    auto percent = [](double value, int total) {
-      return int(std::round(value * 100 / total));
-    };
-    int lo = std::max(0, d.offset);
-    int hi = std::min(source, d.offset + target);
-    Link link{d.side, percent(lo, source), percent(hi, source),
-              percent(lo - d.offset, target), percent(hi - d.offset, target)};
-    if (link.start >= link.end || link.targetStart >= link.targetEnd)
-      return {};
-    for (size_t j = 0; j < result.size(); ++j) {
-      const auto &other = docks[j];
-      if (!other.enabled)
+struct Arrangement {
+  std::vector<Display> screens;
+  std::vector<std::vector<Link>> routes;
+  bool valid = true;
+};
+inline Display place(const Display &base, const Dock &d) {
+  double x = d.side == 0   ? base.x - d.width
+             : d.side == 1 ? base.right()
+                           : base.x + d.offset;
+  double y = d.side == 2   ? base.y - d.height
+             : d.side == 3 ? base.bottom()
+                           : base.y + d.offset;
+  return {d.width, d.height, 1, 1, x, y, d.enabled && base.active};
+}
+inline Arrangement arrange(int w, int h, const std::vector<Dock> &docks) {
+  Arrangement a;
+  a.screens.push_back({w, h, 1, 1, 0, 0, true});
+  for (auto &d : docks)
+    a.screens.push_back({d.width, d.height, 1, 1, 0, 0, false});
+  a.routes.resize(a.screens.size());
+  // Resolve in at most N passes, independent of discovery order.
+  for (size_t pass = 0; pass < docks.size(); ++pass) {
+    bool changed = false;
+    for (size_t i = 0; i < docks.size(); ++i) {
+      auto &d = docks[i];
+      if (!d.enabled || a.screens[i + 1].active || d.anchor < 0 ||
+          size_t(d.anchor) >= a.screens.size() || !a.screens[d.anchor].active)
         continue;
-      auto rectangle = [w, h](const Dock &p) -> Display {
-        return {p.width,
-                p.height,
-                1,
-                1,
-                double(p.side == 0   ? -p.width
-                       : p.side == 1 ? w
-                                     : p.offset),
-                double(p.side == 2   ? -p.height
-                       : p.side == 3 ? h
-                                     : p.offset)};
-      };
-      if (overlaps(rectangle(d), rectangle(other)))
-        return {};
+      a.screens[i + 1] = place(a.screens[d.anchor], d);
+      changed = true;
     }
-    result.push_back(link);
+    if (!changed)
+      break;
   }
-  return result;
+
+  auto pct = [](double n, int span) { return int(std::round(n * 100 / span)); };
+  for (size_t i = 0; i < a.screens.size(); ++i) {
+    auto &s = a.screens[i];
+    if (!s.active)
+      continue;
+    if (!s.valid()) {
+      a.valid = false;
+      return a;
+    }
+    for (size_t j = 0; j < i; ++j) {
+      auto &t = a.screens[j];
+      if (!t.active)
+        continue;
+      if (overlaps(s, t)) {
+        a.valid = false;
+        return a;
+      }
+      int side = s.x == t.right()    ? 0
+                 : s.right() == t.x  ? 1
+                 : s.y == t.bottom() ? 2
+                 : s.bottom() == t.y ? 3
+                                     : -1;
+      if (side < 0)
+        continue;
+      double u = side < 2 ? s.y : s.x, v = side < 2 ? t.y : t.x;
+      int m = side < 2 ? s.pixelsY : s.pixelsX;
+      int n = side < 2 ? t.pixelsY : t.pixelsX;
+      double lo = std::max(u, v), hi = std::min(u + m, v + n);
+      if (hi <= lo)
+        continue;
+      int p = pct(lo - u, m), q = pct(hi - u, m), r = pct(lo - v, n),
+          z = pct(hi - v, n);
+      if (p >= q || r >= z)
+        continue;
+      a.routes[i].push_back({side, p, q, r, z, j});
+      a.routes[j].push_back({side ^ 1, r, z, p, q, i});
+    }
+  }
+  for (size_t i = 0; i < docks.size(); ++i) {
+    auto &d = docks[i];
+    if (!a.screens[i + 1].active)
+      continue;
+    auto &links = a.routes[i + 1];
+    if (std::none_of(links.begin(), links.end(), [&](const Link &l) {
+          return l.to == size_t(d.anchor) && l.side == (d.side ^ 1);
+        }))
+      a.valid = false;
+  }
+  return a;
 }
 } // namespace uch::layout

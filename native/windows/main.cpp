@@ -99,6 +99,8 @@ void choose(int r) {
   if (r < 0)
     return;
   selected = hub_id(r);
+  set(64, to_wstring(hub_mm(-1)));
+  set(65, to_wstring(hub_mm(r)));
   set(51, to_wstring(hub_width(r)));
   set(52, to_wstring(hub_height(r)));
   set(53, to_wstring(hub_speed(r)).substr(0, 4));
@@ -136,6 +138,8 @@ void refresh() {
   for (int i = 60; i <= 63; ++i)
     EnableWindow(controls[i],
                  local && r >= 0 && hub_online(r) && hub_enabled(r));
+  for (int i : {64, 65, 66})
+    EnableWindow(controls[i], local && r >= 0);
   set(54, hub_enabled(r) ? L"暂停" : L"恢复");
   bool paste = r >= 0 && selected.rfind("ADB ", 0) == 0;
   for (int i : {56, 57, 59})
@@ -272,8 +276,12 @@ void build() {
   button(54, L"暂停", 820, 225, 122);
   button(55, L"重试", 953, 225, 122);
   button(58, L"应用尺寸和速度", 820, 269, 255);
-  label(59, L"发送文字将覆盖 Android 剪贴板", 820, 321, 270, 45);
-  widget(56, L"EDIT", L"", 820, 370, 255, 130,
+  label(106, L"主屏 / 设备长边 mm（0 关闭）", 820, 312, 272);
+  widget(64, L"EDIT", L"", 820, 340, 70, 29, ES_NUMBER);
+  widget(65, L"EDIT", L"", 899, 340, 70, 29, ES_NUMBER);
+  button(66, L"校准", 979, 340, 96, 29);
+  label(59, L"发送文字将覆盖 Android 剪贴板", 820, 382, 270, 30);
+  widget(56, L"EDIT", L"", 820, 414, 255, 88,
          ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL);
   button(57, L"发送文字（最多 64 KiB）", 820, 515, 255);
   widget(4, L"EDIT", L"", 260, 604, 528, 75,
@@ -309,6 +317,17 @@ void action(int id) {
   }
   if (id == 19)
     radio_start(checked(19));
+  if (id == 66) {
+    auto mm = [](const wstring &s) {
+      return s.empty() || s.size() > 4 ||
+                     s.find_first_not_of(L"0123456789") != wstring::npos
+                 ? -1
+                 : _wtoi(s.c_str());
+    };
+    if (!hub_calibrate(r, mm(text(64)), mm(text(65))))
+      MessageBox(root, L"请输入主屏和设备长边 20–5000 mm，或均填 0",
+                 L"检查校准参数", MB_OK);
+  }
   if (id == 21)
     hub_reset_layout();
   if (id >= 30 && id < 34)

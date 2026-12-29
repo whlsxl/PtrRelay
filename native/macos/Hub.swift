@@ -112,12 +112,14 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
   let id: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
-  let side: Int32, offset: CGFloat, width: CGFloat, height: CGFloat
+  let side: Int32, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat
   init(_ i: Int32) {
     side = hub_side(i)
-    offset = CGFloat(hub_offset(i))
-    width = CGFloat(hub_width(i))
-    height = CGFloat(hub_height(i))
+    let screen = hub_rect(i)
+    x = CGFloat(screen.x)
+    y = CGFloat(screen.y)
+    width = CGFloat(screen.width)
+    height = CGFloat(screen.height)
     id = String(cString: hub_id(i))
     row = i
     edge = hub_edge(i)
@@ -176,6 +178,8 @@ struct Detail: View {
   let device: Device
   @State private var width = ""
   @State private var height = ""
+  @State private var hostMM = ""
+  @State private var deviceMM = ""
   @State private var text = ""
   @State private var feedback = ""
   @State private var speed = 1.0
@@ -194,6 +198,15 @@ struct Detail: View {
         Text("速度 \(speed,specifier:"%.2f")×")
         Slider(value: $speed, in: 0.25...3, step: 0.25)
       }
+      HStack {
+        Text("可视区长边 (mm)")
+        Text("主屏")
+        TextField("0", text: $hostMM)
+        Text("设备")
+        TextField("0", text: $deviceMM)
+      }
+      Text("量取屏幕长边，不含边框。0 使用逻辑尺寸，主屏参数全局生效。")
+        .font(.caption).foregroundStyle(.secondary)
       if device.id.hasPrefix("ADB ") {
         Text("发送到 Android · 将覆盖设备剪贴板")
         TextEditor(text: $text).frame(height: 100).border(Color.secondary.opacity(0.3))
@@ -213,11 +226,14 @@ struct Detail: View {
         Spacer()
         Button("应用") {
           if valid(), let w = Int32(width), let h = Int32(height),
+            let host = Int32(hostMM), let client = Int32(deviceMM),
+            (1...32767).contains(w), (1...32767).contains(h),
+            hub_calibrate(device.row, host, client) == 1,
             hub_adjust(device.row, w, h, speed) == 1
           {
             dismiss()
           } else {
-            feedback = "请检查设备及尺寸（1–32767）"
+            feedback = "逻辑尺寸 1–32767，校准填两项 20–5000 mm 或均填 0"
           }
         }.keyboardShortcut(.defaultAction)
       }
@@ -225,6 +241,8 @@ struct Detail: View {
       width = String(hub_width(device.row))
       height = String(hub_height(device.row))
       speed = hub_speed(device.row)
+      hostMM = String(hub_mm(-1))
+      deviceMM = String(hub_mm(device.row))
     }
   }
 }
@@ -235,10 +253,7 @@ struct Arrangement: View {
   @State private var message = ""
 
   private func rect(_ d: Device) -> CGRect {
-    let screen = model.primary
-    let x = d.side == 0 ? -d.width : d.side == 1 ? screen.width : d.offset
-    let y = d.side == 2 ? -d.height : d.side == 3 ? screen.height : d.offset
-    return CGRect(x: x, y: y, width: d.width, height: d.height)
+    CGRect(x: d.x, y: d.y, width: d.width, height: d.height)
   }
 
   private func drop(_ d: Device, _ point: CGPoint) {
@@ -254,7 +269,7 @@ struct Arrangement: View {
     let extent = devices.reduce(CGRect(origin: .zero, size: screen)) { $0.union(rect($1)) }
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Text("拖动已连接的屏幕，松手后吸附到主屏边缘。").foregroundStyle(.secondary)
+        Text("拖动已连接的屏幕，松手后吸附到相邻屏幕。").foregroundStyle(.secondary)
         Spacer()
         Button("还原排列") { hub_reset_layout(); message = "" }
       }

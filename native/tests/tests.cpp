@@ -29,15 +29,29 @@ int main() {
     CHECK(!cross(screens, 0, Side::Top, 2200));
     screens[2].active = false;
     CHECK(!cross(screens, 0, Side::Right, 1200));
-    auto ranges = links(1920, 1080,
-                        {{1, 120, 432, 480, true}, {1, 600, 1280, 720, true}});
-    CHECK(ranges && ranges->at(0).start == 11 && ranges->at(0).end == 56);
-    CHECK(ranges->at(1).start == 56 && ranges->at(1).targetEnd == 67);
-    CHECK(!links(1920, 1080,
-                 {{1, 120, 432, 480, true}, {1, 599, 1280, 720, true}}));
-    CHECK(!links(1920, 1080, {{1, 1080, 432, 480, true}}));
-    CHECK(!links(1920, 1080,
-                 {{1, -120, 432, 480, true}, {2, 1820, 500, 400, true}}));
+    auto arrangement = arrange(
+        1920, 1080, {{1, 120, 432, 480, true}, {1, 600, 1280, 720, true}});
+    auto &ranges = arrangement.routes[0];
+    CHECK(arrangement.valid && ranges.size() == 2 && ranges.at(0).start == 11 &&
+          ranges.at(0).end == 56);
+    CHECK(ranges.at(1).start == 56 && ranges.at(1).targetEnd == 67);
+    CHECK(!arrange(1920, 1080,
+                   {{1, 120, 432, 480, true}, {1, 599, 1280, 720, true}})
+               .valid);
+    CHECK(!arrange(1920, 1080, {{1, 1080, 432, 480, true}}).valid);
+    CHECK(!arrange(1920, 1080,
+                   {{1, -120, 432, 480, true}, {2, 1820, 500, 400, true}})
+               .valid);
+    auto chain = arrange(1920, 1080,
+                         {{1, 100, 640, 480, true, 2}, {1, 0, 800, 800, true}});
+    CHECK(chain.valid && chain.screens[1].x == 2720 &&
+          chain.screens[1].y == 100);
+    CHECK(chain.routes[0].size() == 1 && chain.routes[2].size() == 2);
+    CHECK(chain.routes[1][0].to == 2 && chain.routes[1][0].side == 0);
+    CHECK(chain.routes[2][1].to == 1 && chain.routes[2][1].side == 1);
+    auto cycle = arrange(
+        1920, 1080, {{1, 0, 640, 480, true, 2}, {1, 0, 800, 800, true, 1}});
+    CHECK(!cycle.screens[1].active && cycle.routes[0].empty());
     screens[1].sx = 0;
     CHECK(!cross(screens, 0, Side::Right, 640));
   }
@@ -127,6 +141,19 @@ int main() {
     hub_ble("A", 1, nullptr);
     CHECK(hub_side(0) == 2 && hub_offset(0) == 860);
   }
+  CHECK(!hub_calibrate(0, 0, 120));
+  CHECK(!hub_calibrate(0, 400, 5001));
+  CHECK(hub_calibrate(0, 480, 150));
+  CHECK(hub_rect(0).width == 400 && hub_rect(0).height == 600);
+  CHECK(hub_width(0) == 200 && hub_height(0) == 300);
+  CHECK(hub_calibrate(0, 0, 0));
+  CHECK(hub_center(1, 1));
+  CHECK(hub_drop(0, 2820, 390));
+  CHECK(hub_rect(0).x == 2720 && hub_rect(0).y == 240);
+  hub_enable(1, 0);
+  CHECK(!hub_rect(0).attached);
+  hub_enable(1, 1);
+  CHECK(hub_rect(0).attached && hub_rect(0).x == 2720);
   hub_reset_layout();
   CHECK(hub_side(1) == hub_edge(1));
   hub_enable(1, 0);

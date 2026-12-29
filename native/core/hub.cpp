@@ -45,7 +45,8 @@ int number(string key, int fallback, int low, int high) {
 struct Device {
   string id, state = "等待设备", error;
   int edge = 0, width = 800, height = 800, delay = 1;
-  int side = -1, offset = 0;
+  int side = -1, offset = 0, mm = 0;
+  string anchor;
   bool manualSize = false;
   double speed = 1;
   bool enabled = true, ready = false, online = false, opening = false;
@@ -181,6 +182,8 @@ struct Device {
                   local ? 25800 : number("port", 24800, 1, 65535));
   }
   void save() {
+    prefs[id + ".anchor"] = anchor;
+    prefs[id + ".mm"] = std::to_string(mm);
     prefs[id + ".side"] = std::to_string(side);
     prefs[id + ".offset"] = std::to_string(offset);
     prefs[id + ".manual"] = manualSize ? "1" : "0";
@@ -219,6 +222,8 @@ Device *add(string id) {
     d->edge = (d->edge + 1) % 4;
   d->enabled = number(id + ".on", 1, 0, 1);
   d->speed = number(id + ".speed", 100, 25, 300) / 100.;
+  d->anchor = prefs[id + ".anchor"];
+  d->mm = number(id + ".mm", 0, 0, 5000);
   d->side = number(id + ".side", -1, -1, 3);
   d->offset = number(id + ".offset", 0, -32767, 32767);
   d->manualSize = number(id + ".manual", 0, 0, 1);
@@ -489,22 +494,28 @@ std::vector<layout::Dock> docks() {
   std::vector<layout::Dock> result;
   for (auto &d : devices) {
     int side = d->side < 0 ? d->edge : d->side;
-    int offset =
-        d->side < 0
-            ? (side < 2 ? hostHeight - d->height : hostWidth - d->width) / 2
-            : d->offset;
-    result.push_back(
-        {side, offset, d->width, d->height, d->online && d->enabled});
+    int w = d->width, h = d->height;
+    int hostMM = hub_mm(-1);
+    if (d->mm > 0 && hostMM > 0 && hostWidth) {
+      double ratio = double(std::max(hostWidth, hostHeight)) * d->mm /
+                     (double(hostMM) * std::max(w, h));
+      w = std::clamp(int(std::round(w * ratio)), 1, 32767);
+      h = std::clamp(int(std::round(h * ratio)), 1, 32767);
+    }
+    int offset = d->side < 0 ? (side < 2 ? hostHeight - h : hostWidth - w) / 2
+                             : d->offset;
+    int parent = d->anchor.empty() ? 0 : -1;
+    if (parent < 0)
+      for (size_t i = 0; i < devices.size(); ++i)
+        if (devices[i]->id == d->anchor)
+          parent = int(i + 1);
+    result.push_back({side, offset, w, h, d->online && d->enabled, parent});
   }
   return result;
 }
 string routing() {
   std::ostringstream f;
   const char *dirNames[] = {"left", "right", "up", "down"};
-  auto segments = layout::links(hostWidth, hostHeight, docks());
-  if (hostWidth && !segments)
-    return ""; // Invalid after a display change: keep shortcuts but disable
-               // seams.
   if (!hostWidth) {
     for (int i = 0; i < 4; ++i)
       f << "    " << dirNames[i] << " = " << edges[i] << "\n";
@@ -512,21 +523,21 @@ string routing() {
       f << "  " << edges[i] << ":\n    " << dirNames[i ^ 1] << " = PtrRelay\n";
     return f.str();
   }
-  std::ostringstream back;
-  for (size_t i = 0; i < segments->size(); ++i) {
-    const auto &a = (*segments)[i];
-    if (a.side < 0)
-      continue;
-    auto name = edges[devices[i]->edge];
-    string source =
-        "(" + std::to_string(a.start) + "," + std::to_string(a.end) + ")";
-    string dest = "(" + std::to_string(a.targetStart) + "," +
-                  std::to_string(a.targetEnd) + ")";
-    f << "    " << dirNames[a.side] << source << " = " << name << dest << "\n";
-    back << "  " << name << ":\n    " << dirNames[a.side ^ 1] << dest
-         << " = PtrRelay" << source << "\n";
+  auto a = layout::arrange(hostWidth, hostHeight, docks());
+  if (!a.valid)
+    return "";
+  auto name = [](size_t i) {
+    return i ? edges[devices[i - 1]->edge] : "PtrRelay";
+  };
+  for (size_t i = 0; i < a.routes.size(); ++i) {
+    if (i && !a.routes[i].empty())
+      f << "  " << name(i) << ":\n";
+    for (auto &l : a.routes[i])
+      f << "    " << dirNames[l.side] << "(" << l.start << "," << l.end
+        << ") = " << name(l.to) << "(" << l.targetStart << "," << l.targetEnd
+        << ")\n";
   }
-  return f.str() + back.str();
+  return f.str();
 }
 void config() {
   std::ofstream f(fs::u8path(dir + "/synergy.conf"));
@@ -724,6 +735,9 @@ const char *hub_status(int r) {
     return "服务已停止";
   if (d->pasting)
     return "正在发送";
+  if (d->online && d->error.empty() && hostWidth && prefs["host"].empty() &&
+      !hub_rect(r).attached)
+    return "相邻设备离线，拖动以重新连接";
   return d->error.empty() ? d->state.c_str() : d->error.c_str();
 }
 int hub_width(int r) { return at(r) ? at(r)->width : 0; }
@@ -735,64 +749,104 @@ void hub_display(int width, int height) {
   hostWidth = width;
   hostHeight = height;
 }
+int hub_mm(int r) {
+  return r == -1 ? number("hostMM", 0, 0, 5000) : at(r) ? at(r)->mm : 0;
+}
+int hub_calibrate(int r, int host, int mm) {
+  auto d = at(r);
+  auto ok = [](int n) { return n == 0 || (n >= 20 && n <= 5000); };
+  if (!d || !ok(host) || !ok(mm) || (!host && mm))
+    return 0;
+  prefs["hostMM"] = std::to_string(host);
+  d->mm = mm;
+  d->save();
+  return 1;
+}
 int hub_layout_valid() {
-  return layout::links(hostWidth, hostHeight, docks()).has_value();
+  return !hostWidth || layout::arrange(hostWidth, hostHeight, docks()).valid;
 }
 int hub_side(int r) {
-  if (!at(r))
-    return -1;
-  auto positions = docks();
-  return layout::links(hostWidth, hostHeight, positions) ? positions[r].side
-                                                         : at(r)->edge;
-}
-int hub_offset(int r) {
-  if (!at(r))
-    return 0;
-  auto positions = docks();
-  if (layout::links(hostWidth, hostHeight, positions))
-    return positions[r].offset;
   auto d = at(r);
-  return (d->edge < 2 ? hostHeight - d->height : hostWidth - d->width) / 2;
+  return d ? (d->side < 0 ? d->edge : d->side) : -1;
 }
-int hub_dock(int r, int side, int offset) {
+int hub_offset(int r) { return at(r) ? docks()[r].offset : 0; }
+HubRect hub_rect(int r) {
+  if (!at(r))
+    return {};
+  auto ds = docks();
+  auto a = layout::arrange(hostWidth, hostHeight, ds);
+  auto s = a.screens[r + 1];
+  if (!s.active) {
+    // A missing anchor suspends routing. Keep the device draggable for
+    // recovery.
+    auto d = ds[r];
+    d.side = at(r)->edge;
+    d.offset = (d.side < 2 ? hostHeight - d.height : hostWidth - d.width) / 2;
+    s = layout::place(a.screens.front(), d);
+    s.active = false;
+  }
+  return {int(s.x), int(s.y), s.pixelsX, s.pixelsY, int(s.active)};
+}
+static int attachScreen(int r, int anchor, int side, int offset) {
   auto d = at(r);
   if (!d || !d->online || !d->enabled || !hostWidth || !prefs["host"].empty() ||
       side < 0 || side > 3 || offset < -32767 || offset > 32767)
     return 0;
-  auto positions = docks();
-  positions[r].side = side;
-  positions[r].offset = offset;
-  if (!layout::links(hostWidth, hostHeight, positions))
+  auto ds = docks();
+  ds[r].anchor = anchor;
+  ds[r].side = side;
+  ds[r].offset = offset;
+  auto a = layout::arrange(hostWidth, hostHeight, ds);
+  if (!a.valid || !a.screens[r + 1].active)
     return 0;
+  d->anchor = anchor ? devices[anchor - 1]->id : "";
   d->side = side;
   d->offset = offset;
   d->save();
   return 1;
 }
+int hub_dock(int r, int side, int offset) {
+  return attachScreen(r, 0, side, offset);
+}
 int hub_center(int r, int side) {
-  auto d = at(r);
-  if (!d || side < 0 || side > 3)
+  if (!at(r) || side < 0 || side > 3)
     return 0;
-  int gap = side < 2 ? hostHeight - d->height : hostWidth - d->width;
+  auto d = docks()[r];
+  int gap = side < 2 ? hostHeight - d.height : hostWidth - d.width;
   return hub_dock(r, side, gap / 2);
 }
 int hub_drop(int r, double x, double y) {
-  auto d = at(r);
-  if (!d || !hostWidth || !std::isfinite(x) || !std::isfinite(y))
+  if (!at(r) || !hostWidth || !std::isfinite(x) || !std::isfinite(y))
     return 0;
-  double hw = d->width / 2., hh = d->height / 2.;
-  double gaps[] = {std::abs(x + hw), std::abs(x - hostWidth - hw),
-                   std::abs(y + hh), std::abs(y - hostHeight - hh)};
-  int side = int(std::min_element(gaps, gaps + 4) - gaps);
-  double start = side < 2 ? y - hh : x - hw;
-  int length = side < 2 ? d->height : d->width;
-  int span = side < 2 ? hostHeight : hostWidth;
-  if (start <= -length || start >= span)
-    return 0;
-  return hub_dock(r, side, int(std::round(start)));
+  auto ds = docks();
+  auto d = ds[r];
+  // Temporarily remove the moving subtree so no node can attach to a
+  // descendant.
+  ds[r].enabled = false;
+  auto a = layout::arrange(hostWidth, hostHeight, ds);
+  double hw = d.width / 2., hh = d.height / 2., best = 1e9;
+  int anchor = -1, side = -1, offset = 0;
+  for (size_t i = 0; i < a.screens.size(); ++i) {
+    auto &s = a.screens[i];
+    if (!s.active)
+      continue;
+    double gaps[] = {std::abs(x + hw - s.x), std::abs(x - hw - s.right()),
+                     std::abs(y + hh - s.y), std::abs(y - hh - s.bottom())};
+    int k = int(std::min_element(gaps, gaps + 4) - gaps);
+    double start = k < 2 ? y - hh - s.y : x - hw - s.x;
+    if (start <= -(k < 2 ? d.height : d.width) ||
+        start >= (k < 2 ? s.pixelsY : s.pixelsX) || gaps[k] >= best)
+      continue;
+    best = gaps[k];
+    side = k;
+    anchor = int(i);
+    offset = int(std::round(start));
+  }
+  return anchor < 0 ? 0 : attachScreen(r, anchor, side, offset);
 }
 void hub_reset_layout() {
   for (auto &d : devices) {
+    d->anchor.clear();
     d->side = -1;
     d->offset = 0;
     d->save();

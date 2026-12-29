@@ -41,10 +41,8 @@ struct Board {
     for (int i = 0; i < hub_count(); ++i) {
       if (!hub_online(i) || !hub_enabled(i))
         continue;
-      int side = hub_side(i), offset = hub_offset(i);
-      double tw = hub_width(i), th = hub_height(i);
-      double x = side == 0 ? -tw : side == 1 ? w : offset;
-      double y = side == 2 ? -th : side == 3 ? h : offset;
+      auto rect = hub_rect(i);
+      double tw = rect.width, th = rect.height, x = rect.x, y = rect.y;
       tiles.push_back({hub_id(i), i, hub_edge(i) + 1, x, y, tw, th});
       left = std::min(left, x);
       top = std::min(top, y);

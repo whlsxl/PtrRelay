@@ -11,6 +11,7 @@ namespace {
 using std::string;
 GtkWidget *window, *toggle, *canvas, *clients, *logView, *notice, *editor,
     *details, *settings, *mode, *paste;
+GtkWidget *hostMM, *deviceMM;
 GtkWidget *drawing, *placement, *direction[4], *items[4], *speed, *width,
     *height, *enable;
 std::map<string, GtkWidget *> fields, checks;
@@ -125,6 +126,10 @@ void selectDevice(int row) {
   if (row < 0)
     return;
   selected = hub_id(row);
+  gtk_editable_set_text(GTK_EDITABLE(hostMM),
+                        std::to_string(hub_mm(-1)).c_str());
+  gtk_editable_set_text(GTK_EDITABLE(deviceMM),
+                        std::to_string(hub_mm(row)).c_str());
   gtk_editable_set_text(GTK_EDITABLE(width),
                         std::to_string(hub_width(row)).c_str());
   gtk_editable_set_text(GTK_EDITABLE(height),
@@ -310,6 +315,20 @@ void activate(GtkApplication *app, gpointer) {
     if (!hub_adjust(current(), atoi(value(width)), atoi(value(height)),
                     gtk_range_get_value(GTK_RANGE(speed))))
       gtk_label_set_text(GTK_LABEL(notice), "宽高应为 1–32767");
+  });
+  auto calibration = box(panel, true);
+  hostMM = field(calibration, "主屏长边 mm", "0");
+  deviceMM = field(calibration, "设备长边 mm", "0");
+  button(calibration, "校准（0 关闭）", [] {
+    auto mm = [](string s) {
+      return s.empty() || s.size() > 4 ||
+                     s.find_first_not_of("0123456789") != string::npos
+                 ? -1
+                 : atoi(s.c_str());
+    };
+    bool ok = hub_calibrate(current(), mm(value(hostMM)), mm(value(deviceMM)));
+    gtk_label_set_text(GTK_LABEL(notice),
+                       ok ? "已更新校准" : "请填写两项 20–5000 mm 或均填 0");
   });
   paste = box(panel);
   editor = append(paste, gtk_text_view_new());

@@ -27,6 +27,13 @@ double hub_speed(int row);
 // A dock is a host side (left, right, top, bottom) and logical offset.
 void hub_display(int width, int height);
 int hub_layout_valid(void);
+typedef struct {
+  int x, y, width, height, attached;
+} HubRect;
+HubRect hub_rect(int row);
+// Long edge of visible area in millimetres. Zero selects logical sizing.
+int hub_mm(int row); // -1 = host
+int hub_calibrate(int row, int host_mm, int device_mm);
 int hub_side(int row);
 int hub_offset(int row);
 int hub_dock(int row, int side, int offset);

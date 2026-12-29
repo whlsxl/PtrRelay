@@ -106,6 +106,9 @@ esac
         wait_for(lambda: "粘贴" in hub.hub_log().decode())
     wait_for(lambda: not hub.hub_ready(0))
     with connect():
+        phone.sendall(b"display:2400 1080 400\n")
+        wait_for(lambda: hub.hub_width(0) == 960 and hub.hub_height(0) == 432)
+        assert not hub.hub_ready(0)
         hub.hub_enable(0, 0)
         assert not hub.hub_ready(0) and not hub.hub_enabled(0)
     hub.hub_start(0)
@@ -121,8 +124,13 @@ esac
     conf = Path(root) / "synergy.conf"
     wait_for(lambda: "right(10,84) = Top(0,100)" in conf.read_text())
     assert "left(0,100) = PtrRelay(10,84)" in conf.read_text()
+    hub.hub_ble(b"tail", 1, None)
+    assert hub.hub_drop(3, c.c_double(3120), c.c_double(508))
+    wait_for(lambda: "right(0,100) = Bottom(0,100)" in conf.read_text())
+    assert "left(0,100) = Top(0,100)" in conf.read_text()
     hub.hub_ble(b"screen", 0, None)
     wait_for(lambda: "right(10,84)" not in conf.read_text())
+    assert "= Bottom(" not in conf.read_text() and "= Top(" not in conf.read_text()
     hub.hub_shutdown()
     # Re-open the same settings with a fresh process, in a different discovery order.
     import subprocess
@@ -132,8 +140,15 @@ hub = c.CDLL(sys.argv[1])
 root = sys.argv[2].encode()
 hub.hub_init(root, root)
 hub.hub_display(1920, 1080)
+class Rect(c.Structure):
+    _fields_ = [(k,c.c_int) for k in ("x","y","w","h","attached")]
+hub.hub_rect.restype = Rect
+hub.hub_ble(b"tail", 1, None)
+assert not hub.hub_rect(0).attached
 hub.hub_ble(b"screen", 1, None)
-assert hub.hub_side(0) == 1 and hub.hub_offset(0) == 108
+assert hub.hub_side(1) == 1 and hub.hub_offset(1) == 108
+tail = hub.hub_rect(0)
+assert tail.attached and (tail.x,tail.y) == (2720,108)
 hub.hub_shutdown()
 """, sys.argv[1], root], check=True)
     print("PASS: ADB, handshake, HID, Unicode, reconnect, pause, routing and layout restore")

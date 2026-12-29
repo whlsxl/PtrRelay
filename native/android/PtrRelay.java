@@ -33,16 +33,16 @@ public final class PtrRelay {
     }
 
     // app_process has no Activity. Unsupported system versions keep manual sizing.
-    private static void display(PrintWriter replies) {
+    private static String display() {
         try {
             Class<?> manager = Class.forName("android.hardware.display.DisplayManagerGlobal");
             Object service = manager.getMethod("getInstance").invoke(null);
             Display screen = (Display) manager.getMethod("getRealDisplay", int.class).invoke(service, 0);
             DisplayMetrics m = new DisplayMetrics();
             screen.getRealMetrics(m);
-            replies.println("display:" + m.widthPixels + " " + m.heightPixels + " " + m.densityDpi);
+            return "display:" + m.widthPixels + " " + m.heightPixels + " " + m.densityDpi;
         } catch (Exception unavailable) {
-            // Display metadata is optional.
+            return null;
         }
     }
 
@@ -80,7 +80,26 @@ public final class PtrRelay {
                     socket.getOutputStream(), StandardCharsets.UTF_8), true);
             DataInputStream input = new DataInputStream(socket.getInputStream());
             replies.println("device_id:" + args[0]);
-            display(replies);
+            String initial = display();
+            if (initial != null) replies.println(initial);
+            Thread watcher = new Thread(() -> {
+                String previous = initial;
+                try {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        Thread.sleep(1500);
+                        String current = display();
+                        if (current != null && !current.equals(previous)) {
+                            replies.println(current);
+                            if (replies.checkError()) return;
+                            previous = current;
+                        }
+                    }
+                } catch (InterruptedException done) {
+                    // The session ended.
+                }
+            }, "PtrRelay-display");
+            watcher.setDaemon(true);
+            if (initial != null) watcher.start();
             FileDescriptor hid = null;
             try {
                 while (true) {
@@ -103,6 +122,7 @@ public final class PtrRelay {
             } catch (EOFException disconnected) {
                 // Desktop closed its connection.
             } finally {
+                watcher.interrupt();
                 if (hid != null) Os.close(hid);
             }
         }
