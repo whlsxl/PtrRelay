@@ -14,6 +14,7 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
   static let shared = Radio()
   var manager: CBPeripheralManager?
   var reports = [CBMutableCharacteristic]()
+  private var queues = [UUID: ReportQueue]()
   var clients = [UUID: CBCentral]()
   var active = false
   var status = "蓝牙已关闭"
@@ -24,6 +25,7 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
       manager?.removeAllServices()
       for id in clients.keys { hub_ble(id.uuidString, 0, nil) }
       clients.removeAll()
+      queues.removeAll()
       status = "蓝牙已关闭"
     } else if let manager {
       peripheralManagerDidUpdateState(manager)
@@ -37,6 +39,7 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
       status = "请开启蓝牙并允许访问"
       for id in clients.keys { hub_ble(id.uuidString, 0, nil) }
       clients.removeAll()
+      queues.removeAll()
       return
     }
     let hid = CBMutableService(type: CBUUID(string: "1812"), primary: true)
@@ -77,16 +80,27 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
     }
   }
   func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
-    status = error?.localizedDescription ?? "正在广播 · 在 iOS 蓝牙设置中配对并启用辅助触控"
+    status = error?.localizedDescription ?? "正在广播 · 在 Android 或 iOS 蓝牙设置中配对 PtrRelay"
   }
   func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
-    request.value = Data()
+    guard active, let index = reports.firstIndex(where: { $0 === request.characteristic }) else {
+      peripheral.respond(to: request, withResult: .requestNotSupported)
+      return
+    }
+    // The report reference identifies the report, so omit its ID byte.
+    let neutral = ReportQueue.neutral(index)
+    guard request.offset <= neutral.count else {
+      peripheral.respond(to: request, withResult: .invalidOffset)
+      return
+    }
+    request.value = neutral.dropFirst(request.offset)
     peripheral.respond(to: request, withResult: .success)
   }
   func peripheralManager(
     _ peripheral: CBPeripheralManager, central: CBCentral,
     didSubscribeTo characteristic: CBCharacteristic
   ) {
+    guard active, reports.contains(where: { $0 === characteristic }) else { return }
     clients[central.identifier] = central
     hub_ble(central.identifier.uuidString, 1) { name, bytes, n in
       guard let name, let bytes, n > 1,
@@ -94,17 +108,34 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
       else { return }
       let radio = Radio.shared
       let index = Int(bytes[0]) - 1
-      guard let client = radio.clients[key], radio.reports.indices.contains(index) else { return }
-      _ = radio.manager?.updateValue(
-        Data(bytes: bytes + 1, count: Int(n - 1)), for: radio.reports[index],
-        onSubscribedCentrals: [client])
+      guard let client = radio.clients[key], radio.reports.indices.contains(index),
+        radio.reports[index].subscribedCentrals?.contains(client) == true else { return }
+      let report = ReportQueue.Report(index: index, bytes: Data(bytes: bytes + 1, count: Int(n - 1)))
+      if radio.queues[key] == nil && radio.transmit(report, to: client) { return }
+      radio.queues[key, default: ReportQueue()].append(report)
+    }
+  }
+  private func transmit(_ report: ReportQueue.Report, to client: CBCentral) -> Bool {
+    let characteristic = reports[report.index]
+    guard characteristic.subscribedCentrals?.contains(client) == true else { return true }
+    return manager?.updateValue(report.bytes, for: characteristic, onSubscribedCentrals: [client]) == true
+  }
+  func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+    for key in Array(queues.keys) {
+      guard let client = clients[key], var queue = queues.removeValue(forKey: key) else { continue }
+      queue.drain { transmit($0, to: client) }
+      if !queue.pending.isEmpty { queues[key] = queue }
     }
   }
   func peripheralManager(
     _ peripheral: CBPeripheralManager, central: CBCentral,
     didUnsubscribeFrom characteristic: CBCharacteristic
   ) {
+    guard let index = reports.firstIndex(where: { $0 === characteristic }) else { return }
+    queues[central.identifier]?.discard(index)
+    if queues[central.identifier]?.pending.isEmpty == true { queues[central.identifier] = nil }
     if reports.contains(where: { $0.subscribedCentrals?.contains(central) == true }) { return }
+    queues.removeValue(forKey: central.identifier)
     clients.removeValue(forKey: central.identifier)
     hub_ble(central.identifier.uuidString, 0, nil)
   }
@@ -146,7 +177,7 @@ final class Model: ObservableObject {
   @Published var log = ""
   @Published var radio = ""
   private var timer: Timer?
-  private var ticks = 0
+  private var nextRefresh: TimeInterval = 0
   private var inputActivity: NSObjectProtocol?
   init() {
     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -159,8 +190,7 @@ final class Model: ObservableObject {
     if CommandLine.arguments.contains("--start"), AXIsProcessTrusted() { hub_start(1) }
     hub_clipboard(readPasteboard)
     hub_clip_receive { ClipboardRelay.shared.receive($0) }
-    timer = Timer(timeInterval: 0.004, repeats: true) { [weak self] _ in self?.tick() }
-    RunLoop.main.add(timer!, forMode: .common)
+    scheduleInput(active: false)
     NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
     ) { _ in
@@ -168,10 +198,19 @@ final class Model: ObservableObject {
       hub_shutdown()
     }
   }
+  private func scheduleInput(active: Bool) {
+    timer?.invalidate()
+    let poll = Timer(timeInterval: active ? 0.002 : 0.008, repeats: true) { [weak self] _ in
+      self?.tick()
+    }
+    timer = poll
+    RunLoop.main.add(poll, forMode: .common)
+  }
   func tick() {
     hub_tick()
-    ticks += 1
-    if ticks % 40 != 0 { return }
+    let time = ProcessInfo.processInfo.systemUptime
+    guard time >= nextRefresh else { return }
+    nextRefresh = time + 0.16
     ClipboardRelay.shared.poll()
     let rows = (0..<hub_count()).map(Device.init)
     if layoutValid != (hub_layout_valid() != 0) { layoutValid.toggle() }
@@ -179,12 +218,14 @@ final class Model: ObservableObject {
     if live != (hub_running() != 0) { live.toggle() }
     if live && rows.contains(where: { $0.ready }) {
       if inputActivity == nil {
+        scheduleInput(active: true)
         inputActivity = ProcessInfo.processInfo.beginActivity(
           options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "PtrRelay 键鼠转发")
       }
     } else if let token = inputActivity {
       ProcessInfo.processInfo.endActivity(token)
       inputActivity = nil
+      scheduleInput(active: false)
     }
     let current = String(cString: hub_log())
     if log != current { log = current }
@@ -278,8 +319,10 @@ struct Detail: View {
   }
 }
 struct Arrangement: View {
+  let canvasHeight: CGFloat
   @ObservedObject var model: Model
   @State private var snapshot: [Device]?
+  @GestureState(resetTransaction: Transaction(animation: .easeOut(duration: 0.18))) private var pan = CGSize.zero
   @State private var dragging = ""
   @State private var delta = CGSize.zero
   @State private var message = ""
@@ -307,7 +350,7 @@ struct Arrangement: View {
     let extent = devices.reduce(CGRect(origin: .zero, size: screen)) { $0.union(rect($1)) }
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Text("拖动已连接的屏幕，松手后吸附到相邻屏幕。").foregroundStyle(.secondary)
+        Text("拖动本机平移全图，拖动其他屏幕调整排列。松手自动适配。").foregroundStyle(.secondary)
         Spacer()
         Button("还原排列") { hub_reset_layout(); message = "" }
       }
@@ -315,11 +358,10 @@ struct Arrangement: View {
         Text("屏幕尺寸或位置冲突，边缘切换已暂停。请还原排列或调整逻辑尺寸。").foregroundColor(.orange)
       }
       GeometryReader { proxy in
-        let spanX = max(screen.width * 1.35, screen.width/2 - extent.minX, extent.maxX - screen.width/2)
-        let spanY = max(screen.height * 1.22, screen.height/2 - extent.minY, extent.maxY - screen.height/2)
-        let k = min(proxy.size.width / (2.1 * spanX), proxy.size.height / (2.1 * spanY))
-        let ox = (proxy.size.width - screen.width*k) / 2
-        let oy = (proxy.size.height - screen.height*k) / 2
+        let fit = ScreenFit(bounds: extent, canvas: proxy.size)
+        let k = fit.scale
+        let ox = fit.origin.x + pan.width
+        let oy = fit.origin.y + pan.height
         ZStack(alignment: .topLeading) {
           RoundedRectangle(cornerRadius: 14).fill(Color.secondary.opacity(0.08))
           VStack(spacing: 5) {
@@ -328,7 +370,11 @@ struct Arrangement: View {
           }.foregroundStyle(.white)
             .frame(width: screen.width * k, height: screen.height * k)
             .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
-            .clipped().position(x: ox + screen.width*k/2, y: oy + screen.height*k/2)
+            .clipped()
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("screens"))
+              .updating($pan) { value, state, _ in state = value.translation })
+            .position(x: ox + screen.width*k/2, y: oy + screen.height*k/2)
           ForEach(devices) { d in
             let r = rect(d)
             VStack(spacing: 4) {
@@ -339,9 +385,6 @@ struct Arrangement: View {
               .background(Color.indigo, in: RoundedRectangle(cornerRadius: 6))
               .clipped()
               .contentShape(Rectangle())
-              .position(x: ox + r.midX*k, y: oy + r.midY*k)
-              .offset(dragging == d.id ? delta : .zero)
-              .zIndex(dragging == d.id ? 2 : 1)
               .help("\(d.id) · \(Int(d.width)) × \(Int(d.height))")
               .gesture(DragGesture(coordinateSpace: .named("screens"))
                 .onChanged { v in
@@ -352,10 +395,13 @@ struct Arrangement: View {
                 .onEnded { v in
                   drop(d, CGPoint(x: r.midX + v.translation.width/k, y: r.midY + v.translation.height/k))
                 })
+              .position(x: ox + r.midX*k, y: oy + r.midY*k)
+              .offset(dragging == d.id ? delta : .zero)
+              .zIndex(dragging == d.id ? 2 : 1)
           }
-        }.coordinateSpace(name: "screens")
+        }.clipped().coordinateSpace(name: "screens")
           .animation(.easeOut(duration: 0.16), value: extent)
-      }.frame(height: 300)
+      }.frame(height: canvasHeight)
       Text(message.isEmpty ? "按逻辑尺寸排列 · 相对鼠标模式下落点为近似值" : message)
         .font(.caption).foregroundStyle(.secondary)
     }
@@ -382,75 +428,77 @@ struct Dashboard: View {
         Label("连接设置", systemImage: "slider.horizontal.3").tag(1)
         Label("诊断日志", systemImage: "list.bullet.rectangle").tag(2)
       }.frame(minWidth: 165)
-      ScrollView {
-        VStack(alignment: .leading, spacing: 18) {
-          HStack {
-            Text(["设备布局", "连接设置", "诊断日志"][selection ?? 0]).font(.title.bold())
-            Spacer()
-            Button("刷新") { hub_refresh() }
-            Button(model.live ? "停止服务" : "启动服务") {
-              if model.live {
-                Radio.shared.enable(false)
-                advertising = false
-                hub_start(0)
-              } else if !AXIsProcessTrusted() && pref("host").isEmpty {
-                _ = AXIsProcessTrustedWithOptions(
-                  ["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-                status = "请在系统设置的辅助功能中授权，再启动服务。"
-              } else {
-                status = ""
-                hub_start(1)
-              }
-            }.buttonStyle(.borderedProminent)
-          }
-          if !status.isEmpty { Text(status) }
-          if selection == 1 {
-            settings
-          } else if selection == 2 {
+      GeometryReader { panel in
+        ScrollView {
+          VStack(alignment: .leading, spacing: 18) {
             HStack {
-              Button("复制日志") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(model.log, forType: .string)
-              }
-              Button("清空") { hub_clear() }
+              Text(["设备布局", "连接设置", "诊断日志"][selection ?? 0]).font(.title.bold())
+              Spacer()
+              Button("刷新") { hub_refresh() }
+              Button(model.live ? "停止服务" : "启动服务") {
+                if model.live {
+                  Radio.shared.enable(false)
+                  advertising = false
+                  hub_start(0)
+                } else if !AXIsProcessTrusted() && pref("host").isEmpty {
+                  _ = AXIsProcessTrustedWithOptions(
+                    ["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+                  status = "请在系统设置的辅助功能中授权，再启动服务。"
+                } else {
+                  status = ""
+                  hub_start(1)
+                }
+              }.buttonStyle(.borderedProminent)
             }
-            Text(model.log).font(.body.monospaced()).textSelection(.enabled)
-          } else {
-            Text(model.log.components(separatedBy: "\n").first ?? "").foregroundStyle(.secondary)
-            if host.isEmpty {
-              Arrangement(model: model)
-              Text("⌃⌥ Home  返回本机      ⌃⌥ 1–4  按设备编号切换").font(.callout)
-            }
-            if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置开启蓝牙。") }
-            ForEach(model.devices) { device in
-              Divider()
+            if !status.isEmpty { Text(status) }
+            if selection == 1 {
+              settings
+            } else if selection == 2 {
               HStack {
-                VStack(alignment: .leading) {
-                  Text(device.name).lineLimit(1)
-                  Text(device.state).foregroundStyle(.secondary)
+                Button("复制日志") {
+                  NSPasteboard.general.clearContents()
+                  NSPasteboard.general.setString(model.log, forType: .string)
                 }
-                Spacer()
-                if host.isEmpty {
-                  Menu("#\(device.edge + 1) · \(labels[Int(device.side)])侧") {
-                    ForEach(0..<4, id: \.self) { side in
-                      Button(labels[side] + "侧居中") {
-                        guard String(cString: hub_id(device.row)) == device.id else { return }
-                        status = hub_center(device.row, Int32(side)) == 1 ? "" : "位置冲突，请换个位置。"
+                Button("清空") { hub_clear() }
+              }
+              Text(model.log).font(.body.monospaced()).textSelection(.enabled)
+            } else {
+              Text(model.log.components(separatedBy: "\n").first ?? "").foregroundStyle(.secondary)
+              if host.isEmpty {
+                Arrangement(canvasHeight: max(300, panel.size.height - 310), model: model)
+                Text("⌃⌥ Home  返回本机      ⌃⌥ 1–4  按设备编号切换").font(.callout)
+              }
+              if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置开启蓝牙。") }
+              ForEach(model.devices) { device in
+                Divider()
+                HStack {
+                  VStack(alignment: .leading) {
+                    Text(device.name).lineLimit(1)
+                    Text(device.state).foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                  if host.isEmpty {
+                    Menu("#\(device.edge + 1) · \(labels[Int(device.side)])侧") {
+                      ForEach(0..<4, id: \.self) { side in
+                        Button(labels[side] + "侧居中") {
+                          guard String(cString: hub_id(device.row)) == device.id else { return }
+                          status = hub_center(device.row, Int32(side)) == 1 ? "" : "位置冲突，请换个位置。"
+                        }
                       }
-                    }
-                  }.frame(width: 102).disabled(!device.online || !device.enabled)
+                    }.frame(width: 102).disabled(!device.online || !device.enabled)
+                  }
+                  Button("详情") { detail = device }
+                  if !device.ready && device.enabled { Button("重试") { hub_enable(device.row, 1) } }
+                  Toggle(
+                    "启用",
+                    isOn: Binding(
+                      get: { device.enabled }, set: { hub_enable(device.row, $0 ? 1 : 0) })
+                  ).toggleStyle(.switch)
                 }
-                Button("详情") { detail = device }
-                if !device.ready && device.enabled { Button("重试") { hub_enable(device.row, 1) } }
-                Toggle(
-                  "启用",
-                  isOn: Binding(
-                    get: { device.enabled }, set: { hub_enable(device.row, $0 ? 1 : 0) })
-                ).toggleStyle(.switch)
               }
             }
-          }
-        }.padding(28)
+          }.padding(28)
+        }
       }
     }.frame(minWidth: 850, minHeight: 610).tint(.teal).sheet(item: $detail) { Detail(device: $0) }
   }
@@ -459,10 +507,15 @@ struct Dashboard: View {
   @State private var invert = pref("invert") == "1"
   var settings: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Toggle("广播蓝牙键鼠", isOn: $advertising).disabled(!model.live).onChange(of: advertising) {
+      Toggle("广播蓝牙键鼠", isOn: Binding(get: { advertising }, set: {
+        advertising = $0
         Radio.shared.enable($0)
-      }
+      })).disabled(!model.live)
       Text(model.radio)
+      if advertising {
+        Text("蓝牙 HID 仅传键鼠，Android 兼容性待验证。iPhone 指针需开启辅助触控。同一设备请暂停 ADB 输入，避免重复。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       Divider()
       Picker("Android", selection: $mode) {
         Text("UHID · 需要 ADB").tag("UHID")
