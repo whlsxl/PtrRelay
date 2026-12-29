@@ -1,0 +1,37 @@
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+// All functions and callbacks run on the platform UI thread.
+void hub_init(const char *resources, const char *settings);
+void hub_tick(void);
+void hub_shutdown(void);
+int hub_running(void);
+void hub_start(int enabled);
+void hub_refresh(void);
+const char *hub_get(const char *key);
+void hub_set(const char *key, const char *value);
+const char *hub_log(void);
+void hub_clear(void);
+int hub_count(void);
+const char *hub_id(int row);
+const char *hub_status(int row);
+int hub_edge(int row);
+int hub_enabled(int row);
+int hub_ready(int row);
+int hub_width(int row);
+int hub_height(int row);
+double hub_speed(int row);
+void hub_place(int row, int edge);
+void hub_enable(int row, int enabled);
+int hub_adjust(int row, int width, int height, double speed);
+int hub_send(int row, const char *text);
+void hub_request_clipboard(void (*request)(const char *id));
+void hub_clipboard(const char *(*readText)(void));
+void hub_ble(const char *id, int connected,
+             void (*send)(const char *, const uint8_t *, int));
+const uint8_t *hub_descriptor(int *length);
+#ifdef __cplusplus
+}
+#endif

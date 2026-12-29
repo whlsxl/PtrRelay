@@ -1,0 +1,97 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UniControlHub · 排列显示器</title>
+<style>
+*{box-sizing:border-box}body{margin:5vh auto;padding:0 4%;max-width:1180px;background:#f5f6f8;color:#202531;font:15px system-ui}header,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}h1{font-size:26px;margin:8px auto 8px 0}small{color:#576476;letter-spacing:.1em}button,select{font:inherit;background:white;border:1px solid #d4dce6;border-radius:9px;padding:7px 12px;cursor:pointer}p{line-height:1.7;color:#536079}svg{background:radial-gradient(#354357 1px,transparent 1px) 0 0/18px 18px,#162030;border-radius:18px;touch-action:none;user-select:none;width:100%;height:clamp(320px,57vh,620px);display:block}text{fill:white;text-anchor:middle;pointer-events:none}footer{padding:16px;background:white;border-radius:14px;margin-top:12px}output{font-variant-numeric:tabular-nums;color:#05665e}#info{margin-right:auto}line{cursor:crosshair}
+</style>
+<small>UNICONTROLHUB　/　交互原型</small>
+<header><h1>排列显示器</h1><select id="mode" aria-label="排列方式"><option>按系统缩放</option><option>按物理尺寸</option></select><button id="reset">还原排列</button></header>
+<p>拖动任意屏幕，松手后吸附到最近的可用边缘。将鼠标移到薄荷绿色接缝，查看两端的像素坐标。切换模式会重新排列示例。</p>
+<svg id="board" aria-label="四台示例设备的布局"></svg>
+<footer><b id="info"></b><label>系统缩放 <select id="scale"></select></label><label>屏幕 PPI <input id="ppi" type="number" min="50" max="1000" style="width:70px;font:inherit"></label><button id="rotate">旋转 90°</button></footer>
+<p><output id="result" aria-live="polite"></output></p>
+<script>
+const $=id=>document.getElementById(id), board=$('board'), out=$('result')
+let screens, selected, drag, zoom
+const examples=[['Mac',3840,2160,200,218,'#315aa5'],['Windows',2560,1440,150,109,'#246d86'],['Linux',1920,1080,100,96,'#675598'],['Android',1080,2400,250,420,'#15766e']]
+function size(s){
+ s.k=$('mode').selectedIndex?s.ppi/96:s.scale/100
+ s.w=s.pw/s.k;s.h=s.ph/s.k
+}
+function reset(){
+ screens=examples.map(([name,pw,ph,scale,ppi,color])=>{
+ const s={name,pw,ph,scale,ppi,color,x:0,y:0};size(s);return s})
+ const [a,b,c,d]=screens;b.x=a.w;b.y=a.h-b.h;c.x=-c.w;d.x=a.w-d.w;d.y=-d.h
+ select(a);fit()
+}
+function select(s){
+ selected=s;$('scale').innerHTML=[100,125,150,175,200,225,250,275,300].map(n=>'<option value="'+n+'">'+n+'%</option>').join('')
+ $('scale').value=s.scale;$('scale').disabled=!!$('mode').selectedIndex;$('ppi').value=s.ppi
+ out.value='示例数据 · 仅模拟跨屏，不读取系统输入或剪贴板。'
+}
+function fit(){
+ let l=Math.min(...screens.map(s=>s.x)), t=Math.min(...screens.map(s=>s.y))
+ let w=Math.max(...screens.map(s=>s.x+s.w))-l,h=Math.max(...screens.map(s=>s.y+s.h))-t
+ zoom=Math.min(board.clientWidth/(w*1.2),board.clientHeight/(h*1.35))
+ board.setAttribute('viewBox',[l-.1*w,t-.175*h,w*1.2,h*1.35].join(' '));draw()
+}
+function edges(a,b,cb){
+ for(let vertical of [true,false]){
+ let [x,y,w,h]=vertical?['x','y','w','h']:['y','x','h','w']
+ let lo=Math.max(a[y],b[y]),hi=Math.min(a[y]+a[h],b[y]+b[h])
+ if(Math.abs(a[x]+a[w]-b[x])<1e-6&&hi-lo>1e-6)cb(vertical,b[x],lo,hi)
+ }
+}
+function connected(){
+ let seen=new Set([screens[0]])
+ for(let s of seen)for(let a of screens){
+ edges(s,a,()=>seen.add(a));edges(a,s,()=>seen.add(a))}
+ return seen.size==screens.length
+}
+function snap(s){
+ let {x,y}=s,best=Infinity,choice
+ const others=screens.filter(a=>a!==s)
+ function test(X,Y){
+ s.x=X;s.y=Y
+ if(others.some(a=>X<a.x+a.w-1e-6&&X+s.w>a.x+1e-6&&Y<a.y+a.h-1e-6&&Y+s.h>a.y+1e-6)||!connected())return
+ let distance=Math.hypot(x-X,y-Y)
+ if(distance<best){best=distance;choice={x:X,y:Y}}
+ }
+ for(let a of others){
+ for(let X of [a.x-s.w,a.x+a.w])for(let Y of [y,a.y,a.y+a.h-s.h,a.y-s.h+24,a.y+a.h-24])test(X,Y)
+ for(let Y of [a.y-s.h,a.y+a.h])for(let X of [x,a.x,a.x+a.w-s.w,a.x-s.w+24,a.x+a.w-24])test(X,Y)
+ }
+ if(choice)Object.assign(s,choice)
+ return !!choice
+}
+function point(e){return new DOMPoint(e.clientX,e.clientY).matrixTransform(board.getScreenCTM().inverse())}
+function draw(){
+ board.replaceChildren()
+ function add(tag,attrs,txt=''){let n=document.createElementNS(board.namespaceURI,tag);for(let k in attrs)n.setAttribute(k,attrs[k]);n.textContent=txt;board.append(n);return n}
+ for(let s of [...screens.filter(a=>a!==selected),selected]){
+ let {x,y,w,h,name}=s,f=Math.min(16/zoom,w/5,h/4)
+ let n=add('rect',{x,y,width:w,height:h,rx:8/zoom,fill:s.color,stroke:s===selected?'white':'#90a7c3','stroke-width':(s===selected?2.5:1)/zoom})
+ n.style.cursor='grab'
+ n.onpointerdown=e=>{if(drag)return;select(s);let p=point(e);drag={p,x,y};board.setPointerCapture(e.pointerId);draw()}
+ add('text',{x:x+w/2,y:y+h/2,'font-size':f,'font-weight':600},name)
+ if(w*zoom>108)add('text',{x:x+w/2,y:y+h/2+f*1.4,'font-size':f*.76},s.pw+' × '+s.ph)
+ if(s===screens[0])add('rect',{x:x+w*.12,y:y+5/zoom,width:w*.76,height:3/zoom,fill:'white','pointer-events':'none'})
+ }
+ $('info').textContent=selected.name+'　'+Math.round(selected.w)+' × '+Math.round(selected.h)+' 布局单位'
+ if(drag)return
+ for(let a of screens)for(let b of screens)edges(a,b,(v,c,l,h)=>{
+ let line=add('line',{x1:v?c:l,y1:v?l:c,x2:v?c:h,y2:v?h:c,stroke:'#70f6cc','stroke-width':6/zoom})
+ line.onpointermove=e=>{
+ let p=point(e),t=v?p.y:p.x
+ function pos(s,end){return s.name+' ('+(v?(end?s.pw-1:0):Math.floor((t-s.x)*s.k))+', '+(v?Math.floor((t-s.y)*s.k):(end?s.ph-1:0))+')'}
+ out.value=pos(a,true)+' ↔ '+pos(b,false)+' px'
+ }
+ })
+}
+board.onpointermove=e=>{if(!drag)return;let p=point(e);selected.x=drag.x+p.x-drag.p.x;selected.y=drag.y+p.y-drag.p.y;draw()}
+board.onpointerup=board.onpointercancel=e=>{if(!drag)return;if(e.type==='pointercancel'||!snap(selected)){selected.x=drag.x;selected.y=drag.y;out.value='此位置会导致布局断开，已恢复。'}drag=null;fit()}
+function change(fn){let s=selected,old={...s};fn(s);size(s);let ok=snap(s);if(!ok)Object.assign(s,old);select(s);if(!ok)out.value='调整后无法保持连接，已恢复。';fit()}
+$('ppi').onchange=e=>change(s=>{if(e.target.checkValidity()&&e.target.value)s.ppi=+e.target.value})
+$('rotate').onclick=()=>change(s=>{[s.pw,s.ph]=[s.ph,s.pw]})
+$('scale').onchange=e=>change(s=>s.scale=+e.target.value)
+$('reset').onclick=$('mode').onchange=reset;window.onresize=fit;reset()
+</script></html>
