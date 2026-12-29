@@ -62,11 +62,11 @@ public final class PtrRelay {
         private final java.util.Map<String, Method> methods = new java.util.HashMap<>();
         private Object api;
         private long last;
-        private boolean watching;
+        private volatile boolean watching;
         private Object window;
         private Method locked;
 
-        private boolean unlocked() throws Exception {
+        private synchronized boolean unlocked() throws Exception {
             if (window == null) {
                 window = service("window", "android.view.IWindowManager");
                 locked = Class.forName("android.view.IWindowManager").getMethod("isKeyguardLocked");
@@ -124,14 +124,24 @@ public final class PtrRelay {
                         (android.content.ClipDescription) call("getPrimaryClipDescription", null);
                 long stamp = desc == null ? 0 : desc.getTimestamp();
                 long previous = last;
-                last = stamp;
-                if (previous < 0 || previous == stamp || desc == null ||
-                    "PtrRelay".equals(desc.getLabel()) || !desc.hasMimeType("text/plain") ||
+                if (previous < 0 || desc == null) {
+                    last = stamp;
+                    return;
+                }
+                if (previous == stamp) return;
+                if ("PtrRelay".equals(desc.getLabel()) ||
+                    (!desc.hasMimeType("text/plain") && !desc.hasMimeType("text/html")) ||
                     (desc.getExtras() != null && desc.getExtras().getBoolean(
-                            "android.content.extra.IS_SENSITIVE"))) return;
+                            "android.content.extra.IS_SENSITIVE"))) {
+                    last = stamp;
+                    return;
+                }
                 ClipData data = (ClipData) call("getPrimaryClip", null);
-                if (data == null || data.getItemCount() != 1 ||
-                        data.getDescription().getTimestamp() != stamp) return;
+                // A new description may become visible before the data is readable.
+                // Retry next poll and never acknowledge the wrong generation.
+                if (data == null || data.getDescription().getTimestamp() != stamp) return;
+                last = stamp;
+                if (data.getItemCount() != 1) return;
                 CharSequence raw = data.getItemAt(0).getText();
                 if (raw == null || raw.length() == 0 || raw.length() > 65536) return;
                 byte[] payload = raw.toString().getBytes(StandardCharsets.UTF_8);
@@ -327,6 +337,8 @@ public final class PtrRelay {
             watcher.start();
             FileDescriptor hid = null;
             long releaseSpaceAt = 0;
+            boolean nativeSession = false;
+            int shortcut = 0;
             try {
                 while (true) {
                     int length = input.readInt();
@@ -339,7 +351,10 @@ public final class PtrRelay {
                     if (op == 9) {
                         // Only native clients negotiate the short lease. A stalled
                         // desktop must not leave a held key on a live ADB tunnel.
-                        if (body.length == 1 && body[0] == 1) socket.setSoTimeout(1600);
+                        if (!nativeSession && body.length == 1 && body[0] == 1) {
+                            socket.setSoTimeout(1600);
+                            nativeSession = true;
+                        }
                         replies.println("pong");
                         continue;
                     }
@@ -382,6 +397,33 @@ public final class PtrRelay {
                             body[3] = (byte)ny;
                         }
                         cursor.steer(body);
+                    }
+                    // Some Android IMEs consume physical Ctrl+C, and Command
+                    // is a system modifier. Only translate single editing chords
+                    // on native sessions with explicit clipboard opt-in.
+                    if (nativeSession && op == 2 && body.length == 9 && body[0] == 1) {
+                        int key = body[3];
+                        if (shortcut != 0 && key != shortcut) shortcut = 0;
+                        if (clips.watching && hid != null && (body[1] == 1 || body[1] == 8) &&
+                                (key == 4 || key == 6) && body[4] == 0 &&
+                                android.os.Build.VERSION.SDK_INT >= 33) {
+                            if (shortcut == key) continue;
+                            shortcut = key;
+                            byte[] up = event(2, new byte[]{1,0,0,0,0,0,0,0,0});
+                            if (Os.write(hid, up, 0, up.length) != up.length) return;
+                            if (!clips.unlocked()) continue;
+                            Process edit = key == 4
+                                    ? new ProcessBuilder("/system/bin/input", "keycombination", "113", "29").start()
+                                    : new ProcessBuilder("/system/bin/input", "keyevent", "278").start();
+                            if (!edit.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                                edit.destroyForcibly();
+                                return;
+                            }
+                            if (edit.exitValue() == 0) {
+                                if (key == 6) clips.poll(replies);
+                                continue;
+                            }
+                        }
                     }
                     // Two reports from one ADB burst can have the same Android
                     // event time. Keep a short local gap before releasing space

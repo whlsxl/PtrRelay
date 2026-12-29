@@ -143,6 +143,7 @@ final class Radio: NSObject, CBPeripheralManagerDelegate {
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
   let id: String, name: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
+  let syncing: Bool
   let side: Int32, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat
   init(_ i: Int32) {
     side = hub_side(i)
@@ -155,9 +156,10 @@ struct Device: Identifiable, Equatable {
     name = String(cString: hub_name(i))
     row = i
     edge = hub_edge(i)
+    syncing = hub_sync_row() == i
     state = String(cString: hub_status(i))
       + (hub_aligned(i) == 1 ? " · 入屏已校准" : "")
-      + (hub_sync_row() == i ? " · 剪贴板同步中" : "")
+      + (syncing ? " · 剪贴板同步中" : "")
       + (hub_literal_enabled(i) == 1 ? " · 英文直输" : "")
     enabled = hub_enabled(i) != 0
     online = hub_online(i) != 0
@@ -166,6 +168,16 @@ struct Device: Identifiable, Equatable {
 }
 final class Model: ObservableObject {
   @Published var devices: [Device] = []
+  func syncBinding(_ device: Device) -> Binding<Bool> {
+    Binding(get: {
+      self.devices.contains { $0.id == device.id && $0.syncing }
+    }, set: { on in
+      guard String(cString: hub_id(device.row)) == device.id,
+        !on || hub_ready(device.row) != 0,
+        ClipboardRelay.shared.enable(device.row, on) else { return }
+      self.devices = (0..<hub_count()).map(Device.init)
+    })
+  }
   @Published var layoutValid = true
   @Published var primary = CGSize(width: 1440, height: 900)
   func updateScreen() {
@@ -277,6 +289,7 @@ final class Model: ObservableObject {
   }
 }
 struct Detail: View {
+  @ObservedObject var model: Model
   let device: Device
   @State private var width = ""
   @State private var height = ""
@@ -284,7 +297,6 @@ struct Detail: View {
   @State private var deviceMM = ""
   @State private var text = ""
   @State private var feedback = ""
-  @State private var sync = false
   @State private var literal = false
   @State private var speed = 1.0
   @Environment(\.dismiss) var dismiss
@@ -312,15 +324,15 @@ struct Detail: View {
       Text("量取屏幕长边，不含边框。0 使用逻辑尺寸，主屏参数全局生效。")
         .font(.caption).foregroundStyle(.secondary)
       if device.id.hasPrefix("ADB ") {
-        Toggle("双向同步纯文本剪贴板", isOn: Binding(get: { sync }, set: { on in
-          if valid() && ClipboardRelay.shared.enable(device.row, on) { sync = on }
-          else { feedback = "请先连接 Android 设备" }
-        }))
+        Toggle("双向同步纯文本剪贴板", isOn: model.syncBinding(device))
+          .disabled(!model.devices.contains { $0.id == device.id && $0.ready && $0.row == device.row })
+        Text("仅同步开启后新复制的文本。断线后需重新开启。Android 13 及以上支持 ⌘A 和 ⌘C。")
+          .font(.caption).foregroundStyle(.secondary)
         Toggle("英文直输 · 避免平板中文输入法改写字母", isOn: Binding(get: { literal }, set: { on in
           if valid() && hub_literal(device.row, on ? 1 : 0) == 1 { literal = on }
           else { feedback = "请先连接 Android 设备" }
         }))
-        Text("开关即时生效，断开后关闭。直输和发送会覆盖平板剪贴板，请勿用于密码。")
+        Text("直输和发送会覆盖平板剪贴板，请勿用于密码。")
           .font(.caption).foregroundStyle(.secondary)
         Text("在 Mac 上用中文输入法完成选词，再发送到 Android")
         TextEditor(text: $text).frame(height: 100).border(Color.secondary.opacity(0.3))
@@ -352,7 +364,6 @@ struct Detail: View {
         }.keyboardShortcut(.defaultAction)
       }
     }.padding(24).frame(width: 460).onAppear {
-      sync = hub_sync_row() == device.row
       literal = hub_literal_enabled(device.row) == 1
       width = String(hub_width(device.row))
       height = String(hub_height(device.row))
@@ -533,6 +544,11 @@ struct Dashboard: View {
                       }
                     }.frame(width: 102).disabled(!device.online || !device.enabled)
                   }
+                  if device.id.hasPrefix("ADB ") {
+                    Toggle("双向剪贴板", isOn: model.syncBinding(device))
+                      .toggleStyle(.switch).disabled(!device.ready)
+                      .help("仅同步开启后复制的纯文本，断线后自动关闭。不要复制密码。")
+                  }
                   Button("详情") { detail = device }
                   if !device.ready && device.enabled { Button("重试") { hub_enable(device.row, 1) } }
                   Toggle(
@@ -547,7 +563,7 @@ struct Dashboard: View {
         }
       }
     }.onReceive(model.$live) { if !$0 { advertising = false } }
-    .frame(minWidth: 850, minHeight: 610).tint(.teal).sheet(item: $detail) { Detail(device: $0) }
+    .frame(minWidth: 850, minHeight: 610).tint(.teal).sheet(item: $detail) { Detail(model: model, device: $0) }
   }
   @State private var autoStart = pref("autostart") == "1"
   @State private var detect = pref("autoUSB") == "1"
