@@ -19,6 +19,7 @@ void hub_shutdown(void);
 int hub_running(void);
 void hub_start(int enabled);
 void hub_refresh(void);
+const char *hub_adb_path(void);
 const char *hub_get(const char *key);
 void hub_set(const char *key, const char *value);
 const char *hub_log(void);

@@ -14,6 +14,24 @@ import Foundation
         precondition(abs(canvas.height - 2 * top - bounds.height * fit.scale) < 0.001)
       }
     }
+    let pad = "02:00:00:00:00:01", mac = "02-00-00-00-00-02"
+    let record = """
+    shim::record 001 xx:xx:xx:xx:00:02 DUAL SecureConn:T name:"Demo" sec_prop:bond_type:BOND_TYPE_PERSISTENT,bredr_authenticated:T,bredr_encrypted:T,le_encrypted:F
+    """
+    let sample = """
+    \(pad)
+    XX:XX:XX:XX:00:02(Public ) [ACL BR/EDR:Y LE:N] [ Encryption status(BR/EDR): EncryptionStatus{keySize=16, algorithm=2] LE: N/A] Demo
+    \(record)
+    """
+    func verified(_ output: String) -> Bool {
+      AndroidLink.matches(output, pad: pad, mac: mac, name: "Demo")
+    }
+    precondition(verified(sample))
+    precondition(!verified(sample + "\\n" + record))
+    for field in [pad, "00:02", "Demo", "SecureConn:T", "bredr_authenticated:T",
+                  "bredr_encrypted:T", "ACL BR/EDR:Y", "keySize=16", "BOND_TYPE_PERSISTENT"] {
+      precondition(!verified(sample.replacingOccurrences(of: field, with: "missing")))
+    }
     var hid = HIDControl()
     precondition(hid.receive([0x60]) == [0xa0,1])
     precondition(hid.receive([0x71]) == [0] && hid.receive([0x70]) == [3])

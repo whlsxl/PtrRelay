@@ -12,13 +12,18 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   private var interrupt: IOBluetoothL2CAPChannel?
   private var hid = HIDControl()
   private var queue = ReportQueue()
-  private var sending: NSData?
+  private var writes = [UnsafeMutableRawPointer: (packet: NSData, time: TimeInterval)]()
   private var started: TimeInterval = 0
-  private var sentAt: TimeInterval = 0
   private var remote: IOBluetoothDevice?
   private var approved = false
   private var registered = false
   private var opening = false
+  private var nextMotion: TimeInterval = 0
+  private var scheduled = false
+  private var writeID = 0
+  private var session = UUID()
+  private var checking = false
+  private var verifiedUntil: TimeInterval = 0
   private var key = ""
   private var clock: TimeInterval { ProcessInfo.processInfo.systemUptime }
   @Published private(set) var active = false
@@ -107,6 +112,11 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   }
 
   func disconnect(_ reason: String = "已断开，等待蓝牙连接") {
+    session = UUID()
+    nextMotion = 0
+    scheduled = false
+    checking = false
+    verifiedUntil = 0
     let old = [control, interrupt]
     control = nil
     interrupt = nil
@@ -117,7 +127,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     }
     approved = false
     opening = false
-    sending = nil
+    writes.removeAll()
     remote = nil
     queue = ReportQueue()
     hid = HIDControl()
@@ -131,11 +141,29 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       .map { String(format: "%02x", $0) }.joined()
     status = "正在连接 · " + name
   }
-  func connect(_ device: IOBluetoothDevice) {
+  func connect(_ device: IOBluetoothDevice, reconnect: Bool = false) {
     guard available, remote == nil, device.isPaired(), device.addressString != nil else { return }
     select(device)
     approved = true
-    open(17)
+    let token = session
+    if reconnect && device.isConnected() {
+      guard device.closeConnection() == 0 else { disconnect("请在系统中断开该设备后重试"); return }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+        if token == self.session { self.page(device) }
+      }
+    } else { page(device) }
+  }
+  private func page(_ device: IOBluetoothDevice) {
+    let token = session
+    // Paging may take seconds. Never block the input tap's main run loop.
+    DispatchQueue.global().async {
+      let result = device.isConnected() ? 0 : device.openConnection(nil, withPageTimeout: 0x2000, authenticationRequired: true)
+      DispatchQueue.main.async {
+        guard token == self.session else { return }
+        guard result == 0 else { self.disconnect("无法建立蓝牙连接，请检查平板是否在附近"); return }
+        if self.control == nil { self.open(17) }
+      }
+    }
   }
   private func open(_ port: UInt16) {
     guard let remote else { return }
@@ -148,12 +176,23 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   func l2capChannelOpenComplete(_ channel: IOBluetoothL2CAPChannel!, status error: IOReturn) {
     guard channel != nil && (channel === control || channel === interrupt) else { return }
     guard error == 0 else { disconnect("对端拒绝 HID 连接，请从平板蓝牙设置重新连接"); return }
-    if channel === control && interrupt == nil { open(19); return }
+    if channel === control && interrupt == nil, let peer = remote {
+      let token = session
+      DispatchQueue.global().async {
+        let result = peer.requestAuthentication()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+          guard token == self.session, self.interrupt == nil else { return }
+          guard result == 0 else { self.disconnect("蓝牙身份认证失败"); return }
+          self.open(19)
+        }
+      }
+      return
+    }
     opening = false
     update()
   }
   @objc private func incoming(_ notification: IOBluetoothUserNotification, channel: IOBluetoothL2CAPChannel) {
-    guard active, listeners.contains(where: { $0 === notification }),
+    guard !approved, active, listeners.contains(where: { $0 === notification }),
           let peer = channel.device, peer.addressString != nil, channel.isIncoming(),
           remote == nil || peer.addressString == remote?.addressString else { return }
     let isControl = channel.psm == 17
@@ -165,27 +204,54 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   }
 
   func approve() {
-    guard pending, secure else { return }
+    guard pending, remote?.isPaired() == true else { return }
     approved = true
     update()
   }
   private var secure: Bool {
     guard let remote else { return false }
-    return remote.isPaired() && remote.isConnected() && remote.getEncryptionMode() != 0
+    guard remote.isPaired(), remote.isConnected() else { return false }
+    if pref("mode") != "BluetoothADB" { return remote.getEncryptionMode() != 0 }
+    guard approved else { return false }
+    if checking || clock + 4 < verifiedUntil { return verifiedUntil > clock }
+    guard let pad = remote.addressString,
+          let controller = IOBluetoothHostController.default(),
+          let mac = controller.addressAsString(), let localName = controller.nameAsString() else { return false }
+    let token = session, adb = String(cString: hub_adb_path())
+    checking = true
+    if !registered { status = "正在通过 ADB 验证蓝牙加密…" }
+    DispatchQueue.global().async {
+      let valid = AndroidLink.check(adb: adb, pad: pad, mac: mac, name: localName)
+      DispatchQueue.main.async {
+        guard token == self.session else { return }
+        self.checking = false
+        guard valid, pref("mode") == "BluetoothADB" else {
+          self.disconnect("未能验证加密，请检查已授权的 ADB 设备和蓝牙连接")
+          return
+        }
+        self.verifiedUntil = self.clock + 7
+        self.update()
+      }
+    }
+    return verifiedUntil > clock
   }
   func update() {
     guard remote != nil else { return }
-    if sending != nil && clock - sentAt > 1 {
+    if writes.values.contains(where: { clock - $0.time > 1 }) {
       disconnect("蓝牙写入超时，已断开")
       return
     }
-    if !ready || !secure {
-      if registered || clock - started > 30 { disconnect("请重新配对并确认蓝牙连接已加密") }
+    guard ready else {
+      if clock - started > 30 { disconnect("蓝牙通道连接超时") }
       return
     }
     guard approved else {
       if !status.hasPrefix("请确认") { status = "请确认接收键鼠的设备 · " + name }
       if clock - started > 60 { disconnect("等待确认超时") }
+      return
+    }
+    guard secure else {
+      if registered || clock - started > 30 { disconnect("无法确认蓝牙加密，Android 可选 ADB 验证") }
       return
     }
     if hub_running() == 0 {
@@ -205,12 +271,16 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
         disconnect("设备位置已满")
         return
       }
+      enqueue(.init(index: 0, bytes: ReportQueue.neutral(0)))
       status = "蓝牙已连接 · " + name
     }
   }
   private func write(_ data: NSData, to channel: IOBluetoothL2CAPChannel) -> Bool {
-    channel.writeAsync(UnsafeMutableRawPointer(mutating: data.bytes), length: UInt16(data.length),
-                       refcon: nil) == 0
+    writeID = writeID == Int.max ? 1 : writeID + 1
+    let tag = UnsafeMutableRawPointer(bitPattern: writeID)!
+    writes[tag] = (data, clock)
+    return channel.writeAsync(UnsafeMutableRawPointer(mutating: data.bytes), length: UInt16(data.length),
+                              refcon: tag) == 0
   }
   private func enqueue(_ report: ReportQueue.Report) {
     guard ready, approved, !hid.suspended else { return }
@@ -218,22 +288,42 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     pump()
   }
   private func pump() {
-    guard let interrupt, sending == nil, let next = queue.take() else { return }
-    let packet = (Data([0xa1, UInt8(next.index + 1)]) + next.bytes) as NSData
-    hid.inputs[next.index] = next.bytes
-    sending = packet
-    sentAt = clock
-    if !write(packet, to: interrupt) {
-      DispatchQueue.main.async { [weak self] in
-        if self?.interrupt === interrupt { self?.disconnect("蓝牙发送失败") }
+    // Keep a bounded window so mouse motion cannot delay key-up by one
+    // controller acknowledgement per queued report.
+    while let interrupt, writes.count < 5, let first = queue.pending.first {
+      // Separate the first keyboard report from a motion burst. Sending
+      // both back-to-back can lose the initial Shift transition on Android.
+      let motion = first.index == 1 && first.bytes[0] == hid.inputs[1][0] &&
+        first.bytes[3] == 0 && (first.bytes[1] != 0 || first.bytes[2] != 0)
+      if clock < nextMotion && ((motion && queue.pending.count == 1) || first.index == 0) {
+        if !scheduled {
+          scheduled = true
+          let token = session
+          DispatchQueue.main.asyncAfter(deadline: .now() + max(0, nextMotion - clock)) {
+            guard token == self.session else { return }
+            self.scheduled = false
+            self.pump()
+          }
+        }
+        return
+      }
+      if motion { nextMotion = clock + 0.035 }
+      guard let next = queue.take() else { return }
+      let packet = (Data([0xa1, UInt8(next.index + 1)]) + next.bytes) as NSData
+      hid.inputs[next.index] = next.bytes
+      if !write(packet, to: interrupt) {
+        DispatchQueue.main.async { [weak self] in
+          if self?.interrupt === interrupt { self?.disconnect("蓝牙发送失败") }
+        }
+        return
       }
     }
   }
   func l2capChannelWriteComplete(_ channel: IOBluetoothL2CAPChannel!, refcon: UnsafeMutableRawPointer?,
                                  status: IOReturn) {
-    guard channel != nil && channel === interrupt else { return }
+    guard channel != nil, channel === interrupt || channel === control,
+          let refcon, writes.removeValue(forKey: refcon) != nil else { return }
     guard status == 0 else { disconnect("蓝牙写入失败"); return }
-    sending = nil
     pump()
   }
   func l2capChannelClosed(_ channel: IOBluetoothL2CAPChannel!) {

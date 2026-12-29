@@ -854,7 +854,7 @@ void hub_tick() {
       return d->enabled && !d->phone && d->id.rfind("ADB ", 0) == 0;
     });
     nextScan = now() + (missing ? 1500 : 5000);
-    if (nativeHost && prefs["mode"] == "Bluetooth") {
+    if (nativeHost && (prefs["mode"] == "Bluetooth" || prefs["mode"] == "BluetoothADB")) {
       nextScan = UINT64_MAX;
     } else if (prefs["mode"] == "AOA") {
       if (prefs["autoUSB"] == "1")
@@ -905,6 +905,7 @@ void hub_shutdown() {
   uv_loop_close(&loop);
 }
 int hub_running() { return running; }
+const char *hub_adb_path() { return adb.c_str(); }
 const char *hub_get(const char *k) { return prefs[k].c_str(); }
 void hub_set(const char *k, const char *v) {
   prefs[k] = v;

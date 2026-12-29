@@ -77,7 +77,7 @@ final class Model: ObservableObject {
     }
     engineStatus = input.label
     hub_start(1)
-    if pref("mode") == "Bluetooth" && hub_running() != 0 { Radio.shared.enable(true) }
+    if ["Bluetooth", "BluetoothADB"].contains(pref("mode")) && hub_running() != 0 { Radio.shared.enable(true) }
   }
   func stop(_ reason: String = "") {
     input.stop(reason)
@@ -458,6 +458,11 @@ struct Dashboard: View {
                   if devices.isEmpty { Text("尚未发现已配对的手机或平板") }
                   ForEach(devices, id: \.addressString) { device in
                     Button(device.name ?? "蓝牙设备") { radio.connect(device) }
+                    if device.isConnected() {
+                      Button("重连 " + (device.name ?? "蓝牙设备") + "（会中断该设备的其他蓝牙连接）") {
+                        radio.connect(device, reconnect: true)
+                      }
+                    }
                   }
                 }.fixedSize()
               }
@@ -465,7 +470,9 @@ struct Dashboard: View {
           }
           Text("在平板或手机的蓝牙设置中选择这台 Mac，核对配对码。iPhone 指针需开启辅助触控。蓝牙仅传键鼠。")
             .font(.caption).foregroundStyle(.secondary)
-          if radio.active && mode != "Bluetooth" {
+          if mode == "BluetoothADB" {
+            Text("仅用已授权的 ADB 定期验证 Android 蓝牙加密状态。请只连接一台平板，验证失败将断开。").font(.caption)
+          } else if radio.active && mode != "Bluetooth" {
             Text("同一台设备请暂停 ADB 键鼠，或停止服务后选择仅蓝牙并保存。").font(.caption)
           }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
@@ -474,6 +481,7 @@ struct Dashboard: View {
         Text("UHID · ADB").tag("UHID")
         Text("AOA · USB").tag("AOA")
         Text("仅蓝牙").tag("Bluetooth")
+        Text("蓝牙 + ADB 验证").tag("BluetoothADB")
       }.pickerStyle(.segmented).disabled(model.live)
       Text("地址留空使用 Mac 原生输入。修改连接参数前请先停止服务。")
       Group {
@@ -491,6 +499,7 @@ struct Dashboard: View {
           status = "端口范围为 1–65535"
           return
         }
+        if pref("mode") != mode && radio.connected { radio.disconnect() }
         for (k, v) in [
           "mode": mode, "host": host, "port": port, "name": name, "uhid": uhid, "lock": lock,
           "autostart": autoStart ? "1" : "0", "autoUSB": detect ? "1" : "0",
