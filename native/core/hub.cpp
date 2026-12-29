@@ -702,7 +702,7 @@ void hub_shutdown() {
   hub_start(0);
   if (usbOK)
     libusb_exit(nullptr);
-  for (int i = 0; i < 50 && uv_loop_alive(&loop); i++) {
+  for (int i = 0; i < 180 && uv_loop_alive(&loop); i++) {
     uv_run(&loop, UV_RUN_NOWAIT);
     uv_sleep(5);
   }

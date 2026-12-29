@@ -114,7 +114,7 @@ esac
     hub.hub_start(0)
     # A harmless local process exercises service reload with no OS input capture.
     service = Path(root) / "synergy-server"
-    service.write_text("#!/bin/sh\nexec sleep 30\n")
+    service.write_text("#!/bin/sh\ntrap '' TERM\nexec sleep 30\n")
     service.chmod(0o700)
     hub.hub_set(b"host", b"")
     hub.hub_display(1920, 1080)

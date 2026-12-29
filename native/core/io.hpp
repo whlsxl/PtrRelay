@@ -88,6 +88,7 @@ struct Child {
   string result;
   bool ended = false, eof = false, reaped = false;
   int status = -1;
+  uv_timer_t *stopTimer = nullptr;
   std::function<void(int, string)> done;
   void finish() {
     if (!ended || !eof)
@@ -119,6 +120,12 @@ struct Child {
     options.exit_cb = [](uv_process_t *proc, int64_t code, int sig) {
       auto p = static_cast<Child *>(proc->data);
       p->ended = true;
+      if (p->stopTimer) {
+        uv_close((uv_handle_t *)p->stopTimer, [](uv_handle_t *handle) {
+          delete reinterpret_cast<uv_timer_t *>(handle);
+        });
+        p->stopTimer = nullptr;
+      }
       p->status = sig ? -1 : int(code);
       uv_close((uv_handle_t *)proc, [](uv_handle_t *h) {
         auto p = static_cast<Child *>(h->data);
@@ -149,8 +156,20 @@ struct Child {
     return p;
   }
   void stop() {
-    if (!ended)
-      uv_process_kill(&process, SIGTERM);
+    if (ended || stopTimer)
+      return;
+    uv_process_kill(&process, SIGTERM);
+#ifndef _WIN32
+    // A server stuck during shutdown must not block subsequent layout changes.
+    stopTimer = new uv_timer_t{};
+    uv_timer_init(&loop, stopTimer);
+    stopTimer->data = this;
+    uv_timer_start(stopTimer, [](uv_timer_t *timer) {
+      auto child = static_cast<Child *>(timer->data);
+      if (!child->ended)
+        uv_process_kill(&child->process, SIGKILL);
+    }, 600, 0);
+#endif
   }
 };
 } // namespace uch

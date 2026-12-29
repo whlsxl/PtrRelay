@@ -78,14 +78,16 @@ inline int key(int c, bool &shift) {
 struct Input {
   int x = 0, y = 0, buttons = 0;
   double dx = 0, dy = 0;
-  std::vector<int> held;
+  // Synergy on macOS may send key ID zero on release. Match the physical
+  // button from key-down even if modifiers or keyboard layout changed.
+  std::map<int, int> held;
   std::function<void(Bytes)> send;
   std::function<void()> paste;
   void keyboard(int mods) {
     Bytes report = bytes({1, mods, 0});
-    for (auto k : held)
+    for (const auto &entry : held)
       if (report.size() < 9)
-        report += char(k);
+        report += char(entry.second);
     report.resize(9);
     send(report);
   }
@@ -172,9 +174,12 @@ struct Input {
         paste();
         return;
       }
-      held.erase(std::remove(held.begin(), held.end(), k), held.end());
+      int button = b.size() >= 10 ? u16(b, 8) : 0;
+      int id = button ? button : -k;
       if (down && k)
-        held.push_back(k);
+        held[id] = k;
+      else
+        held.erase(id);
       keyboard(((c & 2) ? 1 : 0) | ((c & 1) || shift ? 2 : 0) | (c & 4) |
                ((c & 16) ? 8 : 0));
     }

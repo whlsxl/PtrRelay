@@ -79,6 +79,15 @@ int main() {
   packets.clear();
   input.event("DMRM" + word(100) + word(-100), 3, false);
   CHECK(packets.size() == 3 && packets[2][2] == 46);
+  input.event("DKDN" + word('4') + word(0) + word(21), 1, false);
+  input.event("DKDN" + word('2') + word(0) + word(19), 1, false);
+  input.event("DKUP" + word(0) + word(0) + word(21), 1, false);
+  CHECK(packets.back()[3] == 31 && packets.back()[4] == 0);
+  input.event("DKUP" + word(0) + word(0) + word(19), 1, false);
+  CHECK(packets.back() == bytes({1, 0, 0, 0, 0, 0, 0, 0, 0}));
+  input.event("DKDN" + word('a') + word(0), 1, false);
+  input.event("DKUP" + word('a') + word(0), 1, false);
+  CHECK(packets.back()[3] == 0);
   bool pasted = false;
   input.paste = [&] { pasted = true; };
   input.event("DKDN" + word('v') + word(2), 1, false);
