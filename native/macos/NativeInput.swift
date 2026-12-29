@@ -22,6 +22,14 @@ final class NativeInput {
   private var source: CFRunLoopSource?
   private var watchdog: DispatchSourceTimer?
   private var lease: InputLease?
+  // The session tap suppresses delivery to apps, but WindowServer may
+  // already have moved the pointer. Never globally detach or hide it.
+  private var anchor: CGPoint?
+  private let warp: (CGPoint) -> CGError
+  init(warp: @escaping (CGPoint) -> CGError = CGWarpMouseCursorPosition) {
+    self.warp = warp
+  }
+
   private var row: Int32 = -1
   private var x: Int32 = 0, y: Int32 = 0
   private var buttons = 0
@@ -83,6 +91,7 @@ final class NativeInput {
   }
 
   private func home() {
+    anchor = nil
     row = -1
     buttons = 0
     locked = false
@@ -135,6 +144,13 @@ final class NativeInput {
       home()
       return false
     }
+    if row < 0 {
+      guard let point = CGEvent(source: nil)?.location else {
+        trip("无法定位本机指针")
+        return false
+      }
+      anchor = point
+    }
     row = target
     x = px
     y = py
@@ -150,9 +166,9 @@ final class NativeInput {
     if target >= 0 { return enter(target, px, py) }
     home()
     let bounds = CGDisplayBounds(CGMainDisplayID()).insetBy(dx: 6, dy: 6)
-    guard tap != nil else { return true }
-    CGWarpMouseCursorPosition(CGPoint(x: min(bounds.maxX, max(bounds.minX, CGFloat(px))),
-                                      y: min(bounds.maxY, max(bounds.minY, CGFloat(py)))))
+    let landing = CGPoint(x: min(bounds.maxX, max(bounds.minX, CGFloat(px))),
+                          y: min(bounds.maxY, max(bounds.minY, CGFloat(py))))
+    if warp(landing) != .success { trip("无法恢复本机指针") }
     return true
   }
 
@@ -183,6 +199,12 @@ final class NativeInput {
         return CGDisplayBounds(id.uint32Value).contains(probe)
       }) { return false }
       return cross(side, Int32(side < 2 ? p.y : p.x))
+    }
+    // Pin only while processing a remote motion. No periodic warp, so
+    // disabling the tap or exiting immediately restores local movement.
+    guard let anchor, warp(anchor) == .success else {
+      trip("无法固定本机指针")
+      return false
     }
     let w = hub_width(row), h = hub_height(row)
     let nx = x + max(-4096, min(4096, dx)), ny = y + max(-4096, min(4096, dy))

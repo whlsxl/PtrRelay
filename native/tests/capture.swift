@@ -34,7 +34,19 @@ private var reports: [[UInt8]] = []
     precondition(lease.check(0.3, renew: true))
     precondition(!lease.check(0.8, renew: false))
     precondition(!lease.check(0.81, renew: true))
-    let input = NativeInput()
+    var pins = [CGPoint]()
+    var failWarp = false
+    let input = NativeInput { point in
+      pins.append(point)
+      return failWarp ? .failure : .success
+    }
+    func motion(_ dragged: Bool = false) -> Bool {
+      let kind: CGEventType = dragged ? .leftMouseDragged : .mouseMoved
+      let event = CGEvent(mouseEventSource: nil, mouseType: kind,
+                          mouseCursorPosition: CGPoint(x: 200, y: 120), mouseButton: .left)!
+      event.setIntegerValueField(.mouseEventDeltaX, value: 4)
+      return input.consume(kind, event)
+    }
     func key(_ code: UInt16, _ flags: CGEventFlags = []) -> Bool {
       let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
       event.flags = flags
@@ -45,10 +57,17 @@ private var reports: [[UInt8]] = []
     precondition(key(18, chord))
     precondition(key(48) && reports.last?[3] == 43)
     precondition(key(0) && reports.last?[3] == 4 && reports.last?[4] == 43)
+    precondition(motion() && reports.last?[2] == 4)
     hub_button(1,1)
+    precondition(motion(true) && pins.count == 2 && pins.first == pins.last)
     precondition(key(53, chord) && hub_active() == -1)
     precondition(reports.suffix(3).allSatisfy { $0.dropFirst().allSatisfy { $0 == 0 } })
-    precondition(!key(0) && !key(18, chord))
+    precondition(!key(0) && !key(18, chord) && !motion() && pins.count == 2)
+    input.stop()
+    precondition(key(18, chord))
+    failWarp = true
+    precondition(!motion() && hub_active() == -1 && !input.fault.isEmpty)
+    failWarp = false
     input.stop()
     precondition(key(18, chord) && key(115, chord) && !key(0))
     precondition(key(18, chord) && key(53) && key(53) && !key(0))
