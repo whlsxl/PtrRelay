@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--server-port", type=int, default=5037)
     parser.add_argument("--serial", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--lease", action="store_true", help="Stop heartbeats and verify autonomous release")
     args = parser.parse_args()
     adb = [args.adb, "-P", str(args.server_port)]
     target = adb + ["-s", args.serial]
@@ -83,8 +84,20 @@ def main():
             raise SystemExit("UHID registration not observed")
         send(2, b"\x01" + bytes(8))
         send(2, b"\x02" + bytes(4))
-        send(3)
-        if proc.wait(timeout=6):
+        if args.lease:
+            assert reader.readline(128) == b"pong\n"
+            send(9, b"\x01")
+            assert reader.readline(128) == b"pong\n"
+            start = time.monotonic()
+            # Hold the connection open without heartbeats, simulating a hung host.
+            proc.wait(timeout=4)
+            elapsed = time.monotonic() - start
+            if not 1.2 <= elapsed <= 3.5:
+                raise SystemExit("Unexpected lease duration")
+            print(f"Bridge released after {elapsed:.2f}s")
+        else:
+            send(3)
+        if not args.lease and proc.wait(timeout=6):
             raise SystemExit("Bridge exited with an error")
     for _ in range(20):
         if not registered():

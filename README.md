@@ -10,11 +10,20 @@
 
 ## 屏幕排列
 
-三端按主屏的逻辑尺寸显示画布。Linux 在 X11 下优先读取主显示器，缺少主屏标识时采用 GDK 列表的第一块屏幕。将已连接的设备拖到主屏或另一台设备的边缘，松手吸附并保存。也可以在设备列表中选中设备，使用方向按钮或菜单放到主屏对应边缘中央。串接时，中间设备离线会暂停依赖它的边缘切换，重连后按原位置恢复。碰撞、仅接触角点或不足 1% 精度的接缝可能无法设置。Mac 拖动期间保持画布稳定，松手后热重载随附服务的接缝配置。Windows、Linux 仍会短暂重启本地服务。Ctrl + Alt + 1–4 按设备编号切换。Android 优先显示系统设备名称，无法获取时回退到型号或连接标识。显示条件变化导致冲突时，边缘切换暂停，请还原排列。外部服务自行管理屏幕位置。
+三端按主屏的逻辑尺寸显示画布。Linux 在 X11 下优先读取主显示器，缺少主屏标识时采用 GDK 列表的第一块屏幕。将已连接的设备拖到主屏或另一台设备的边缘，松手吸附并保存。也可以在设备列表中选中设备，使用方向按钮或菜单放到主屏对应边缘中央。串接时，中间设备离线会暂停依赖它的边缘切换，重连后按原位置恢复。碰撞、仅接触角点或不足 1% 精度的接缝可能无法设置。Mac 拖动期间保持画布稳定，松手后直接按新布局计算跨屏落点。Windows、Linux 仍会短暂重启本地服务。Ctrl + Alt + 1–4 按设备编号切换。Android 优先显示系统设备名称，无法获取时回退到型号或连接标识。显示条件变化导致冲突时，边缘切换暂停，请还原排列。外部服务自行管理屏幕位置。
 
 校准时量取主屏和设备可视区的长边，不含边框，分别输入 20–5000 毫米。主屏长度全局共享。设备填 0 恢复逻辑尺寸，两项都填 0 停用全局校准。校准只调整画布比例和接缝。
 
 三端均支持在 Android UHID 连接时读取像素尺寸和系统密度，首次读取成功后约每 1.4 秒检查一次变化，旋转后自动更新。逻辑尺寸为像素乘 160 再除以 densityDpi。以 1080 × 2400、400 dpi 为例，逻辑尺寸为 432 × 960。手动修改尺寸后固定该值。未读到元数据时可手动指定尺寸。相对 HID 输入无法保证真实指针的像素落点。
+
+## Mac 本机输入与紧急停止
+
+连接设置中的外部地址留空，PtrRelay 通过 macOS 原生事件接口接管输入。启动时先移动到主屏内部，再从已连接的边缘移出。控制远端时菜单栏会显示停止快捷键。实体显示器优先。按住鼠标拖动时不切屏。
+
+- 按 **Control + Option + Esc** 或在远端快速连按两次 **Esc**，立即停止接管。停止后需手动启动服务。
+- 按 **Control + Option + Home** 只返回本机并解除锁定。没有 Home 键时可用紧急停止。
+- 主循环失去响应、输入监听异常、远端控制期间设备掉线或 30 秒无输入会触发保护。休眠、切换用户或主屏配置变化也会停止接管。
+- 新版 Android 桥接与 Mac 原生模式协商短心跳，主机停止响应时平板自行注销虚拟键鼠。外部服务器模式不安装 Mac 事件监听，按外部服务器的规则返回。
 
 ## Mac 与 Android 平板
 
@@ -32,22 +41,23 @@ Android 前台工具显示设备名、分辨率、密度和键盘、鼠标各自
 
 ## 构建与运行
 
-干净检出可直接编译与测试。源码仓库不附带预编译运行组件。需要本地 Synergy 服务时，在构建前执行以下命令。仅使用外部服务时可省略 server，仅使用 AOA 或蓝牙时可省略 android。
+干净检出可直接编译与测试。源码仓库不附带预编译运行组件。Windows、Linux 需要本地 Synergy 服务时，在构建前执行以下命令。仅使用外部服务时可省略 server，仅使用 AOA 或蓝牙时可省略 android。
 
 ```sh
 python3 tools/runtime.py server android
 ```
 
-[运行组件脚本](tools/runtime.py) 的 server 选项下载固定公开版本并验证 SHA-256。android 选项从[本地 Java 源码](native/android/PtrRelay.java)编译，不下载预编译 JAR。请使用 JDK 17 或 21，设置 ANDROID_HOME 指向已安装 Android SDK Platform 与 Build Tools 的目录，也可用 ANDROID_JAR 和 R8_JAR 指定 android.jar 与 D8/R8 工具。可先阅读[来源说明](NOTICE.md)。也可以将自己构建的兼容组件存入 runtime/。macOS 和 Linux 的服务文件名为 synergy-server，需有执行权限。Windows 使用 synergy-server.exe 及其运行库。UHID 需要 PtrRelay.jar 和可用的 adb。新增或替换组件后请用新的构建目录重新编译。
+[运行组件脚本](tools/runtime.py) 的 server 选项下载固定公开版本并验证 SHA-256。android 选项从[本地 Java 源码](native/android/PtrRelay.java)编译，不下载预编译 JAR。请使用 JDK 17 或 21，设置 ANDROID_HOME 指向已安装 Android SDK Platform 与 Build Tools 的目录，也可用 ANDROID_JAR 和 R8_JAR 指定 android.jar 与 D8/R8 工具。可先阅读[来源说明](NOTICE.md)。也可以将自己构建的兼容组件存入 runtime/。Linux 的服务文件名为 synergy-server，需有执行权限。Windows 使用 synergy-server.exe 及其运行库。UHID 需要 PtrRelay.jar 和可用的 adb。新增或替换组件后请用新的构建目录重新编译。
 
-本地服务监听回环地址，默认端口 25800，UHID 默认端口 9945。外部模式使用明文 IPv4，默认端口 24800，仅在可信隔离网络中使用。请勿开放到公网。连接前检查目标设备和权限，分享日志前移除设备名称、标识和地址。
+Windows 和 Linux 的本地服务监听回环地址，默认端口 25800，UHID 默认端口 9945。外部模式使用明文 IPv4，默认端口 24800，仅在可信隔离网络中使用。请勿开放到公网。连接前检查目标设备和权限，分享日志前移除设备名称、标识和地址。
 
 ### macOS 12+
 
-安装 Xcode 命令行工具。启动 build/native/PtrRelay.app，按需授予辅助功能与蓝牙权限。本地构建采用临时签名。
+安装 Xcode 命令行工具。Mac 本机模式不启动 Synergy，不监听 25800 端口。启动 build/native/PtrRelay.app，按需授予辅助功能与蓝牙权限。本地构建采用临时签名。
 
 ```sh
 brew install libusb libuv pkg-config
+python3 tools/runtime.py android  # 使用 Android UHID 时执行
 bash native/macos/build.sh
 sh native/tests/test.sh
 ```

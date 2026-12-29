@@ -337,6 +337,9 @@ public final class PtrRelay {
                     input.readFully(body);
                     if (op == 3 || op == 4) return;
                     if (op == 9) {
+                        // Only native clients negotiate the short lease. A stalled
+                        // desktop must not leave a held key on a live ADB tunnel.
+                        if (body.length == 1 && body[0] == 1) socket.setSoTimeout(1600);
                         replies.println("pong");
                         continue;
                     }

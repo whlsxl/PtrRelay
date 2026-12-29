@@ -6,6 +6,15 @@ extern "C" {
 // All functions and callbacks run on the platform UI thread.
 void hub_init(const char *resources, const char *settings);
 void hub_tick(void);
+// Local macOS capture. -1 is the host, -2 means no crossing.
+int hub_focus(int row, int x, int y);
+int hub_active(void);
+void hub_release(void);
+int hub_cross(int side, int offset, int *x, int *y);
+void hub_motion(int x, int y);
+void hub_button(int button, int down);
+void hub_scroll(int ticks);
+void hub_key(int key, int mods, int physical, int action);
 void hub_shutdown(void);
 int hub_running(void);
 void hub_start(int enabled);

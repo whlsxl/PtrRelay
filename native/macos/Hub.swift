@@ -169,11 +169,41 @@ final class Model: ObservableObject {
   @Published var layoutValid = true
   @Published var primary = CGSize(width: 1440, height: 900)
   func updateScreen() {
+    if input.active { stop("显示器配置改变，已停止接管") }
     guard let frame = NSScreen.screens.first?.frame else { return }
     primary = frame.size
     hub_display(Int32(frame.width), Int32(frame.height))
   }
   @Published var live = false
+  @Published var engineStatus = ""
+  private let input = NativeInput()
+  private var indicator: NSStatusItem?
+  private func showRemote(_ remote: Bool) {
+    if remote && indicator == nil {
+      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+      item.button?.title = "跨屏中 · ⌃⌥ Esc 停止"
+      indicator = item
+    } else if !remote, let item = indicator {
+      NSStatusBar.system.removeStatusItem(item)
+      indicator = nil
+    }
+  }
+  func start() {
+    if pref("host").isEmpty && !input.start() {
+      engineStatus = input.fault
+      return
+    }
+    engineStatus = input.label
+    hub_start(1)
+  }
+  func stop(_ reason: String = "") {
+    input.stop(reason)
+    showRemote(false)
+    hub_start(0)
+    Radio.shared.enable(false)
+    engineStatus = reason
+    live = false
+  }
   @Published var log = ""
   @Published var radio = ""
   private var timer: Timer?
@@ -187,15 +217,25 @@ final class Model: ObservableObject {
     NotificationCenter.default.addObserver(
       forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
     ) { [weak self] _ in self?.updateScreen() }
-    if CommandLine.arguments.contains("--start"), AXIsProcessTrusted() { hub_start(1) }
+    let workspace = NSWorkspace.shared.notificationCenter
+    for event in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                  NSWorkspace.sessionDidResignActiveNotification] {
+      workspace.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+        if self?.input.active == true { self?.stop("系统休眠或切换用户，已停止接管") }
+      }
+    }
+    if CommandLine.arguments.contains("--start") || pref("autostart") == "1" {
+      DispatchQueue.main.async { [weak self] in self?.start() }
+    }
     hub_clipboard(readPasteboard)
     hub_clip_receive { ClipboardRelay.shared.receive($0) }
     scheduleInput(active: false)
     NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-    ) { _ in
-      Radio.shared.enable(false)
+    ) { [weak self] _ in
+      self?.input.stop()
       hub_shutdown()
+      Radio.shared.enable(false)
     }
   }
   private func scheduleInput(active: Bool) {
@@ -207,10 +247,14 @@ final class Model: ObservableObject {
     RunLoop.main.add(poll, forMode: .common)
   }
   func tick() {
+    if !input.poll() { stop(input.fault); return }
     hub_tick()
+    if input.active && hub_running() == 0 { input.stop() }
     let time = ProcessInfo.processInfo.systemUptime
     guard time >= nextRefresh else { return }
     nextRefresh = time + 0.16
+    showRemote(input.active && hub_active() >= 0)
+    if input.active && engineStatus != input.label { engineStatus = input.label }
     ClipboardRelay.shared.poll()
     let rows = (0..<hub_count()).map(Device.init)
     if layoutValid != (hub_layout_valid() != 0) { layoutValid.toggle() }
@@ -437,20 +481,22 @@ struct Dashboard: View {
               Button("刷新") { hub_refresh() }
               Button(model.live ? "停止服务" : "启动服务") {
                 if model.live {
-                  Radio.shared.enable(false)
                   advertising = false
-                  hub_start(0)
+                  model.stop()
                 } else if !AXIsProcessTrusted() && pref("host").isEmpty {
                   _ = AXIsProcessTrustedWithOptions(
                     ["AXTrustedCheckOptionPrompt": true] as CFDictionary)
                   status = "请在系统设置的辅助功能中授权，再启动服务。"
                 } else {
                   status = ""
-                  hub_start(1)
+                  model.start()
                 }
               }.buttonStyle(.borderedProminent)
             }
             if !status.isEmpty { Text(status) }
+            if !model.engineStatus.isEmpty {
+              Text(model.engineStatus).font(.headline).foregroundColor(model.live ? .teal : .orange)
+            }
             if selection == 1 {
               settings
             } else if selection == 2 {
@@ -466,7 +512,7 @@ struct Dashboard: View {
               Text(model.log.components(separatedBy: "\n").first ?? "").foregroundStyle(.secondary)
               if host.isEmpty {
                 Arrangement(canvasHeight: max(300, panel.size.height - 310), model: model)
-                Text("⌃⌥ Home  返回本机      ⌃⌥ 1–4  按设备编号切换").font(.callout)
+                Text("⌃⌥ Esc 紧急停止 · ⌃⌥ Home 返回本机 · ⌃⌥ 1–4 切换设备").font(.callout)
               }
               if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置开启蓝牙。") }
               ForEach(model.devices) { device in
@@ -500,7 +546,8 @@ struct Dashboard: View {
           }.padding(28)
         }
       }
-    }.frame(minWidth: 850, minHeight: 610).tint(.teal).sheet(item: $detail) { Detail(device: $0) }
+    }.onReceive(model.$live) { if !$0 { advertising = false } }
+    .frame(minWidth: 850, minHeight: 610).tint(.teal).sheet(item: $detail) { Detail(device: $0) }
   }
   @State private var autoStart = pref("autostart") == "1"
   @State private var detect = pref("autoUSB") == "1"
@@ -521,13 +568,13 @@ struct Dashboard: View {
         Text("UHID · 需要 ADB").tag("UHID")
         Text("AOA · 仅 USB").tag("AOA")
       }.pickerStyle(.segmented)
-      Text("外部服务地址留空使用内置服务。修改连接参数前请先停止服务。")
+      Text("地址留空使用 Mac 原生输入。修改连接参数前请先停止服务。")
       Group {
         TextField("外部服务器 IPv4", text: $host)
         TextField("服务器端口", text: $port)
         TextField("客户端名", text: $name)
         TextField("UHID 端口", text: $uhid)
-        TextField("锁鼠快捷键", text: $lock)
+        TextField("锁鼠快捷键（如 Control+Alt+L）", text: $lock)
       }
       Toggle("启动时开启服务", isOn: $autoStart)
       Toggle("自动检测 USB", isOn: $detect)

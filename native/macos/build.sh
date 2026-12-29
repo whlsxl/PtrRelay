@@ -4,7 +4,11 @@ cd "$(dirname "$0")/../.."
 export MACOSX_DEPLOYMENT_TARGET=12.0
 app=build/native/PtrRelay.app
 mkdir -p "$app/Contents/"{MacOS,Resources} build/native/cache
-for file in PtrRelay.jar synergy-server; do
+# Never carry the previous input server into an incremental Mac build.
+if [[ -f "$app/Contents/Resources/synergy-server" ]]; then
+  unlink "$app/Contents/Resources/synergy-server"
+fi
+for file in PtrRelay.jar; do
   if [[ -f "runtime/$file" ]]; then
     cp "runtime/$file" "$app/Contents/Resources/"
   else
@@ -29,6 +33,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 clang++ -std=c++17 -Wall -O2 -c native/core/hub.cpp $(pkg-config --cflags libusb-1.0 libuv) -o build/native/hub.o
-swiftc -swift-version 5 -parse-as-library -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/Hub.swift native/macos/ScreenFit.swift native/macos/ReportQueue.swift native/macos/ClipboardRelay.swift build/native/hub.o "$(pkg-config --variable=libdir libuv)/libuv.a" "$(pkg-config --variable=libdir libusb-1.0)/libusb-1.0.a" -lc++ -framework IOKit -framework Security -framework CoreFoundation -framework SystemConfiguration -o "$app/Contents/MacOS/PtrRelay"
+swiftc -swift-version 5 -parse-as-library -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/Hub.swift native/macos/NativeInput.swift native/macos/ScreenFit.swift native/macos/ReportQueue.swift native/macos/ClipboardRelay.swift build/native/hub.o "$(pkg-config --variable=libdir libuv)/libuv.a" "$(pkg-config --variable=libdir libusb-1.0)/libusb-1.0.a" -lc++ -framework IOKit -framework Security -framework CoreFoundation -framework SystemConfiguration -o "$app/Contents/MacOS/PtrRelay"
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"

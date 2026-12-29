@@ -1,0 +1,66 @@
+import AppKit
+
+func pref(_ key: String) -> String { String(cString: hub_get(key)) }
+private var reports: [[UInt8]] = []
+
+// No event tap, posts, real Bluetooth, ADB or clipboard. All reports terminate
+// at a fake subscriber in this process.
+@main struct CaptureChecks {
+  static func main() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    hub_init(root.path, root.path)
+    defer { hub_shutdown() }
+    hub_display(1600, 1000)
+    hub_start(1)
+    precondition(hub_running() == 1)
+    hub_ble("mock", 1) { _, bytes, count in
+      reports.append(Array(UnsafeBufferPointer(start: bytes, count: Int(count))))
+    }
+    hub_tick()
+    precondition(hub_ready(0) == 1)
+    var x: Int32 = 0, y: Int32 = 0
+    for side: Int32 in 0...3 {
+      precondition(hub_center(0, side) == 1)
+      let offset: Int32 = side < 2 ? 500 : 800
+      precondition(hub_cross(side, offset, &x, &y) == 0)
+      precondition(hub_focus(0, x, y) == 1)
+      precondition(hub_cross(side ^ 1, side < 2 ? y : x, &x, &y) == -1)
+      precondition((side < 2 ? y : x) == offset)
+      hub_release()
+    }
+    let lease = InputLease(0)
+    precondition(lease.check(0.3, renew: true))
+    precondition(!lease.check(0.8, renew: false))
+    precondition(!lease.check(0.81, renew: true))
+    let input = NativeInput()
+    func key(_ code: UInt16, _ flags: CGEventFlags = []) -> Bool {
+      let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
+      event.flags = flags
+      return input.consume(.keyDown, event)
+    }
+    let chord: CGEventFlags = [.maskControl, .maskAlternate]
+    precondition(!key(0))
+    precondition(key(18, chord))
+    precondition(key(48) && reports.last?[3] == 43)
+    precondition(key(0) && reports.last?[3] == 4 && reports.last?[4] == 43)
+    hub_button(1,1)
+    precondition(key(53, chord) && hub_active() == -1)
+    precondition(reports.suffix(3).allSatisfy { $0.dropFirst().allSatisfy { $0 == 0 } })
+    precondition(!key(0) && !key(18, chord))
+    input.stop()
+    precondition(key(18, chord) && key(115, chord) && !key(0))
+    precondition(key(18, chord) && key(53) && key(53) && !key(0))
+    input.stop()
+    precondition(key(18, chord))
+    let event = CGEvent(source: nil)!
+    precondition(!input.consume(.tapDisabledByTimeout, event) && hub_active() == -1)
+    precondition(!key(0))
+    input.stop()
+    precondition(key(18, chord))
+    hub_ble("mock", 0, nil)
+    precondition(!key(0) && hub_active() == -1 && !input.fault.isEmpty)
+    print("PASS: native routing, key releases, emergency stop, home, lease, detach")
+  }
+}

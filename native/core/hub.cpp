@@ -43,6 +43,14 @@ int number(string key, int fallback, int low, int high) {
   }
 }
 void (*receiveClip)(const char *) = nullptr;
+struct Device;
+Device *focused = nullptr;
+#if defined(__APPLE__) && !defined(PTRRELAY_TEST_ADB)
+constexpr bool nativeHost = true;
+#else
+constexpr bool nativeHost = false;
+#endif
+bool direct() { return nativeHost && prefs["host"].empty(); }
 struct Device {
   bool syncing = false, literal = false;
   bool aligned = false;
@@ -134,6 +142,7 @@ struct Device {
     return 1;
   }
   void stop() {
+    if (focused == this) focused = nullptr;
     lastMove.clear();
     pendingText.clear();
     if (ready)
@@ -193,50 +202,56 @@ struct Device {
     } else if (op == "CBYE" || op[0] == 'E')
       peer->close();
     else if (ready) {
-      // Keep only the newest absolute position per event-loop turn.
-      // A button/key boundary always flushes the preceding motion first.
-      if (phone && op == "DMMV" && b.size() >= 8 && !input.buttons) {
-        lastMove = b;
-        return;
-      }
-      flushMove();
-      if (literal && op == "DKRP")
-        return;
-      if (compose(b))
-        return;
-      if (op == "COUT" || op == "DMDN" || op == "DKDN") {
-        flushText();
-        pendingText.clear();
-      }
-      if (op == "CINN" && phone && b.size() >= 8 && !input.buttons) {
-        aligned = false;
-        int x = std::min(width - 1, u16(b, 4)),
-            y = std::min(height - 1, u16(b, 6));
-        // Snap the crossed axis, retaining the coordinate along the seam.
-        // An explicit edge takes precedence over the saved dock on chained
-        // layouts.
-        if (prefs["host"].empty() && x > 0 && x < width - 1 && y > 0 &&
-            y < height - 1) {
-          int face = side < 0 ? edge : side;
-          if (face < 2)
-            x = face == 0 ? width - 1 : 0;
-          else
-            y = face == 2 ? height - 1 : 0;
-        }
-        phone->send(command(8, word(x) + word(y) + word(width) + word(height)));
-      }
-      input.event(b, speed, prefs["invert"] == "1");
+      deliver(b);
     }
+  }
+  void deliver(const Bytes &b) {
+    auto op = b.substr(0, 4);
+    // Keep only the newest absolute position per event-loop turn.
+    // A button/key boundary always flushes the preceding motion first.
+    if (phone && op == "DMMV" && b.size() >= 8 && !input.buttons) {
+      lastMove = b;
+      return;
+    }
+    flushMove();
+    if (literal && op == "DKRP")
+      return;
+    if (compose(b))
+      return;
+    if (op == "COUT" || op == "DMDN" || op == "DKDN") {
+      flushText();
+      pendingText.clear();
+    }
+    if (op == "CINN" && phone && b.size() >= 8 && !input.buttons) {
+      aligned = false;
+      int x = std::min(width - 1, u16(b, 4)),
+          y = std::min(height - 1, u16(b, 6));
+      // Snap the crossed axis, retaining the coordinate along the seam.
+      // An explicit edge takes precedence over the saved dock on chained
+      // layouts.
+      if (prefs["host"].empty() && x > 0 && x < width - 1 && y > 0 &&
+          y < height - 1) {
+        int face = side < 0 ? edge : side;
+        if (face < 2)
+          x = face == 0 ? width - 1 : 0;
+        else
+          y = face == 2 ? height - 1 : 0;
+      }
+      phone->send(command(8, word(x) + word(y) + word(width) + word(height)));
+    }
+    input.event(b, speed, prefs["invert"] == "1");
   }
   void tick() {
     flushMove();
-    if (phone && heartbeat && now() >= pingAt) {
-      if (now() - lastReply > 8500) {
+    if (phone && heartbeat) {
+      if (now() - lastReply > (direct() ? 1200 : 8500)) {
         phone->close();
         return;
       }
-      phone->send(command(9, {}));
-      pingAt = now() + 2000;
+      if (now() >= pingAt) {
+        pingAt = now() + (direct() ? 250 : 2000);
+        phone->send(command(9, direct() ? bytes({1}) : Bytes{}));
+      }
     }
     if (now() >= flushAt)
       flushText();
@@ -248,6 +263,11 @@ struct Device {
     }
     if (!online || !enabled || !running)
       return;
+    if (direct()) {
+      ready = phone ? heartbeat : (usb || ble);
+      state = ready ? "已连接" : "等待心跳";
+      return;
+    }
     if (peer) {
       if (deadline && now() > deadline)
         peer->close();
@@ -385,6 +405,7 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
           return;
         }
         d->phone = s;
+        d->pingAt = 0;
         d->input.tapSpace = true;
         d->failures = 0;
         d->adbRetry = 0;
@@ -775,7 +796,7 @@ void hub_init(const char *resources, const char *settings) {
 #endif
   usbOK = libusb_init(nullptr) == 0;
   note("Ctrl + Alt + Home  ·  返回本机");
-  if (prefs["autostart"] == "1")
+  if (!nativeHost && prefs["autostart"] == "1")
     hub_start(1);
 }
 void hub_start(int on) {
@@ -803,6 +824,11 @@ void hub_start(int on) {
     return;
   ++epoch;
   running = true;
+  if (direct()) {
+    note("Mac 原生输入 · Control + Option + Esc 紧急停用");
+    nextScan = 0;
+    return;
+  }
   if (prefs["host"].empty()) {
     if (!fs::is_regular_file(fs::u8path(base + "/synergy-server"
 #ifdef _WIN32
@@ -915,6 +941,72 @@ const char *hub_status(int r) {
 int hub_width(int r) { return at(r) ? at(r)->width : 0; }
 int hub_height(int r) { return at(r) ? at(r)->height : 0; }
 double hub_speed(int r) { return at(r) ? at(r)->speed : 1; }
+void hub_release() {
+  auto d = focused;
+  focused = nullptr;
+  if (!d) return;
+  d->lastMove.clear();
+  d->pendingText.clear();
+  d->input.reset();
+  note("已交还本机");
+}
+int hub_active() {
+  if (focused && running && focused->enabled && focused->online &&
+      focused->ready && focused->error.empty()) {
+    for (int i = 0; i < hub_count(); ++i)
+      if (at(i) == focused) return i;
+  }
+  hub_release();
+  return -1;
+}
+int hub_focus(int row, int x, int y) {
+  hub_release();
+  auto d = at(row);
+  if (!direct() || !running || !d || !d->ready || !d->enabled ||
+      !d->online || !d->error.empty() || !hub_layout_valid() ||
+      !hub_rect(row).attached) return 0;
+  focused = d;
+  x = std::clamp(x, 0, d->width - 1);
+  y = std::clamp(y, 0, d->height - 1);
+  d->deliver("CINN" + word(x) + word(y));
+  if (hub_active() != row) return 0;
+  note("原生输入切至设备 " + std::to_string(d->edge + 1));
+  return 1;
+}
+int hub_cross(int side, int offset, int *x, int *y) {
+  if (!direct() || !running || !x || !y || side < 0 || side > 3) return -2;
+  auto a = layout::arrange(hostWidth, hostHeight, docks());
+  if (!a.valid) return -2;
+  for (int i = 0; i < hub_count(); ++i) {
+    auto &s = a.screens[i + 1];
+    auto d = at(i);
+    s.active = s.active && d->ready && d->error.empty();
+    s.sx = double(d->width) / s.pixelsX;
+    s.sy = double(d->height) / s.pixelsY;
+    s.pixelsX = d->width;
+    s.pixelsY = d->height;
+  }
+  auto hit = layout::cross(a.screens, hub_active() + 1, layout::Side(side), offset);
+  if (!hit) return -2;
+  *x = hit->x;
+  *y = hit->y;
+  return int(hit->index) - 1;
+}
+void hub_motion(int x, int y) {
+  if (hub_active() >= 0) focused->deliver("DMMV" + word(x) + word(y));
+}
+void hub_button(int button, int down) {
+  if (hub_active() >= 0 && button >= 1 && button <= 3)
+    focused->deliver(Bytes(down ? "DMDN" : "DMUP") + bytes({button}));
+}
+void hub_scroll(int ticks) {
+  if (hub_active() >= 0) focused->deliver("DMWM" + word(0) + word(ticks));
+}
+void hub_key(int key, int mods, int physical, int action) {
+  if (hub_active() >= 0)
+    focused->deliver(Bytes(action == 2 ? "DKRP" : action ? "DKDN" : "DKUP") +
+                     word(key) + word(mods) + word(physical));
+}
 void hub_display(int width, int height) {
   if (width < 1 || height < 1 || width > 32767 || height > 32767)
     return;
