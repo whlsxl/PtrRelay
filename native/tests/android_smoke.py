@@ -36,7 +36,8 @@ def main():
         raise SystemExit("Unexpected model")
 
     def registered():
-        return 'Name="PtrRelay"' in device("shell", "cat", "/proc/bus/input/devices")
+        listing = device("shell", "cat", "/proc/bus/input/devices")
+        return set(re.findall(r'^N: Name="(PtrRelay(?: [^"]*)?)"$', listing, re.M))
 
     if registered():
         raise SystemExit("PtrRelay input already active")
@@ -74,7 +75,8 @@ def main():
 
         send(1, descriptor)
         for _ in range(20):
-            if registered():
+            names = registered()
+            if "PtrRelay" in names or {"PtrRelay Keyboard", "PtrRelay Mouse"} <= names:
                 break
             time.sleep(0.1)
         else:
@@ -84,7 +86,11 @@ def main():
         send(3)
         if proc.wait(timeout=6):
             raise SystemExit("Bridge exited with an error")
-    if registered():
+    for _ in range(20):
+        if not registered():
+            break
+        time.sleep(0.1)
+    else:
         raise SystemExit("UHID device still active")
     print("PASS: display, UHID registration, neutral reports and teardown")
 
