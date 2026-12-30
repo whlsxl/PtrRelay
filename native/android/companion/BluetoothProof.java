@@ -1,6 +1,7 @@
 package io.github.whlsxl.ptrrelay;
 
 import android.app.*;
+import android.widget.Toast;
 import android.bluetooth.*;
 import android.content.Intent;
 import android.os.IBinder;
@@ -15,6 +16,8 @@ public final class BluetoothProof extends Service {
     private static final UUID SERVICE = UUID.fromString("8c50a481-7c38-4dca-b98d-9edb28b37dec");
     private static final String KEY = "PtrRelay-BluetoothProof-v1";
     static volatile long keepUntil;
+    static volatile long waitingUntil;
+    private BluetoothDevice selected;
     static volatile String status = "未连接 · 无需开启开发者模式";
     private volatile BluetoothSocket current;
     private volatile BluetoothServerSocket listening;
@@ -23,6 +26,8 @@ public final class BluetoothProof extends Service {
     private void cancel() {
         generation++;
         keepUntil = 0;
+        waitingUntil = 0;
+        selected = null;
         BluetoothServerSocket l = listening;
         listening = null;
         if (l != null) try { l.close(); } catch (IOException ignored) {}
@@ -97,12 +102,22 @@ public final class BluetoothProof extends Service {
                 end("请先完成系统配对");
                 return START_NOT_STICKY;
             }
+            // Reopening a live listener rotates its RFCOMM port. The Mac
+            // may still be discovering or connecting to the original port.
+            if (peer.equals(selected) && (listening != null || current != null)
+                    && android.os.SystemClock.elapsedRealtime() < deadline) {
+                Toast.makeText(this, listening != null ? "正在等待 Mac，请在电脑端选择「用 Pad 验证」" :
+                        "验证通道已建立，无需重复连接", Toast.LENGTH_SHORT).show();
+                return START_NOT_STICKY;
+            }
             cancel();
+            selected = peer;
             int token = generation;
             BluetoothServerSocket server = getSystemService(BluetoothManager.class).getAdapter()
                     .listenUsingRfcommWithServiceRecord("PtrRelay Verify", SERVICE);
             listening = server;
-            status = "等待 Mac · 请在 Mac 选择「用 Pad 验证」";
+            status = "等待 Mac · 请在电脑端打开「连接已配对设备」→「用 Pad 验证」";
+            waitingUntil = android.os.SystemClock.elapsedRealtime() + 115000;
             deadline = android.os.SystemClock.elapsedRealtime() + 120000;
             keepUntil = deadline;
             main.removeCallbacks(watch);
@@ -116,6 +131,7 @@ public final class BluetoothProof extends Service {
                             if (token == generation) end("设备不匹配");
                             return;
                         }
+                        waitingUntil = 0;
                         current = socket;
                         listening = null;
                         deadline = android.os.SystemClock.elapsedRealtime() + 8000;
@@ -123,7 +139,7 @@ public final class BluetoothProof extends Service {
                         new Thread(() -> runProof(socket, peer), "PtrRelay-proof").start();
                     });
                 } catch (Exception failed) {
-                    main.post(() -> { if (token == generation) end("等待超时，请重新连接"); });
+                    main.post(() -> { if (token == generation) end("等待 Mac 超时 · 点重连后还需在 Mac 端选择「用 Pad 验证」"); });
                 }
             }, "PtrRelay-accept").start();
         } catch (Exception e) { end("无法启动验证，请检查蓝牙和附近设备权限"); }

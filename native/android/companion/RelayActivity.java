@@ -19,6 +19,8 @@ public final class RelayActivity extends Activity implements InputManager.InputD
     private final Runnable showProof = new Runnable() {
         public void run() {
             String text = BluetoothProof.status;
+            long remaining = BluetoothProof.waitingUntil - android.os.SystemClock.elapsedRealtime();
+            if (remaining > 0) text += "  ·  剩余 " + ((remaining + 999) / 1000) + " 秒";
             if (!text.contentEquals(bluetooth.getText())) bluetooth.setText(text);
             bluetooth.setKeepScreenOn(android.os.SystemClock.elapsedRealtime() < BluetoothProof.keepUntil);
             if (foreground) bluetooth.postDelayed(this, 500);
@@ -44,6 +46,7 @@ public final class RelayActivity extends Activity implements InputManager.InputD
                 }
             }
         } catch (RuntimeException ignored) { }
+        Toast.makeText(this, "请重新选择已配对的 Mac", Toast.LENGTH_SHORT).show();
         selectMac();
     }
 
@@ -199,6 +202,7 @@ public final class RelayActivity extends Activity implements InputManager.InputD
             label("纯蓝牙键鼠", 21);
             label("Mac 选择「仅蓝牙」，开启蓝牙键鼠。系统配对后在此选择 Mac，再在 Mac 选「用 Pad 验证」，核对指纹。锁屏后需要重新连接。", 15);
             bluetooth = label("", 16);
+            bluetooth.setTextColor(Color.parseColor("#125E59"));
             LinearLayout bt = row();
             action(bt, "连接已配对 Mac", this::selectMac);
             action(bt, "重连上次 Mac", this::retryMac);
