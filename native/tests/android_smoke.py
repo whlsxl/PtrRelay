@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--lease", action="store_true", help="Stop heartbeats and verify autonomous release")
+    parser.add_argument("--motion", action="store_true",
+                        help="Test motion bursts and reversal on the foreground PtrRelay Pad screen")
     args = parser.parse_args()
     adb = [args.adb, "-P", str(args.server_port)]
     target = adb + ["-s", args.serial]
@@ -84,8 +86,34 @@ def main():
             raise SystemExit("UHID registration not observed")
         send(2, b"\x01" + bytes(8))
         send(2, b"\x02" + bytes(4))
-        if args.lease:
+        if args.motion or args.lease:
             assert reader.readline(128) == b"pong\n"
+        if args.motion:
+            if "io.github.whlsxl.ptrrelay/" not in device("shell", "dumpsys window | grep mCurrentFocus= | tail -1"):
+                raise SystemExit("Bring the PtrRelay test screen to the foreground")
+            listing = device("shell", "cat", "/proc/bus/input/devices")
+            nodes = re.findall(r'Name="PtrRelay Mouse"[^"]*?Handlers=[^\n]*?(event\d+)', listing)
+            if len(nodes) != 1:
+                raise SystemExit("Expected one PtrRelay mouse")
+            monitor = cleanup.enter_context(subprocess.Popen(
+                target + ["shell", "timeout", "4", "getevent", "-lt", "/dev/input/" + nodes[0]],
+                stdout=subprocess.PIPE, text=True))
+            cleanup.callback(monitor.kill)
+            time.sleep(0.4)
+            def packet(op, data):
+                return struct.pack(">IBB", len(data) + 2, op, 1) + data
+            # Same-direction samples may merge, but an immediate reversal
+            # must not cancel to zero or eat the following heartbeat.
+            for _ in range(3):
+                conn.sendall(b"".join(packet(2, bytes([2, 0, dx, 0, 0])) for dx in (3, 3, 253, 253))
+                             + packet(9, b""))
+                assert reader.readline(128) == b"pong\n"
+                time.sleep(.05)
+            events = monitor.communicate(timeout=6)[0]
+            values = [int(v, 16) for v in re.findall(r"REL_X\s+([0-9a-fA-F]+)", events)]
+            assert sum(0 < v < 2**31 for v in values) >= 3 and sum(v >= 2**31 for v in values) >= 3
+            print("PASS: motion bursts, reversal and heartbeat boundary")
+        if args.lease:
             send(9, b"\x01")
             assert reader.readline(128) == b"pong\n"
             start = time.monotonic()

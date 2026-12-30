@@ -190,6 +190,21 @@ public final class PtrRelay {
                 throw new IOException("Incomplete mouse report");
         }
 
+        // A keepalive may arrive together with the landing request. It must
+        // not truncate alignment, but queued input should get the next turn.
+        private boolean pendingInput(DataInputStream stream) throws IOException {
+            int waiting = stream.available();
+            if (waiting == 0) return false;
+            if (waiting != 7) return true;
+            stream.mark(7);
+            try {
+                return stream.readInt() != 3 || stream.readUnsignedByte() != 9 ||
+                        stream.readUnsignedByte() != 1 || stream.readUnsignedByte() != 1;
+            } finally {
+                stream.reset();
+            }
+        }
+
         boolean align(FileDescriptor fd, byte[] body, DataInputStream stream) throws Exception {
             display = null;
             DisplayMetrics m = metrics;
@@ -227,12 +242,13 @@ public final class PtrRelay {
             int fineSteps = 0;
             for (int step = 0; step < 24 && metrics == m; step++) {
                 double dx = tx - point.x, dy = ty - point.y;
-                if (Math.max(Math.abs(dx), Math.abs(dy)) <= 1) break;
+                double error = Math.max(Math.abs(dx), Math.abs(dy));
+                if (error <= 1) break;
                 // A single HID count may cover multiple pixels. Do not oscillate
                 // indefinitely between the two nearest reachable positions.
-                if (Math.max(Math.abs(dx), Math.abs(dy)) < 3 && ++fineSteps > 12) break;
+                if (error < 3 && ++fineSteps > 12) break;
                 if (android.os.SystemClock.uptimeMillis() >= until ||
-                        (step >= 4 && stream.available() > 0)) break;
+                        (step >= 4 && pendingInput(stream))) break;
                 int mx = step(dx, gain), my = step(dy, gain);
                 move(fd, mx, my);
                 Thread.sleep(3);
@@ -264,6 +280,10 @@ public final class PtrRelay {
                 display = null;
                 return;
             }
+            // A burst from the wireless tunnel can arrive before the last
+            // UHID report has reached InputReader. Do not pay the same
+            // distance twice while waiting for the cursor to catch up.
+            boolean stale = p.x == fromX && p.y == fromY;
             double distance = Math.hypot(previousX, previousY);
             if (distance >= 1) {
                 double observed = Math.hypot(p.x - fromX, p.y - fromY) / distance;
@@ -278,8 +298,10 @@ public final class PtrRelay {
             // Discard the old target on an actual direction change.
             if (b[2] * previousX < 0) aimX = Math.max(0, Math.min(display.widthPixels-1, p.x+b[2]*sx));
             if (b[3] * previousY < 0) aimY = Math.max(0, Math.min(display.heightPixels-1, p.y+b[3]*sy));
-            previousX = (aimX - p.x) * b[2] > 0 ? steerStep(aimX - p.x) : 0;
-            previousY = (aimY - p.y) * b[3] > 0 ? steerStep(aimY - p.y) : 0;
+            double dx = stale && previousX * b[2] > 0 ? b[2] * sx : aimX - p.x;
+            double dy = stale && previousY * b[3] > 0 ? b[3] * sy : aimY - p.y;
+            previousX = dx * b[2] > 0 ? steerStep(dx) : 0;
+            previousY = dy * b[3] > 0 ? steerStep(dy) : 0;
             b[2] = (byte) previousX;
             b[3] = (byte) previousY;
         }
@@ -335,6 +357,11 @@ public final class PtrRelay {
             }, "PtrRelay-display");
             watcher.setDaemon(true);
             watcher.start();
+            try {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
+            } catch (SecurityException ignored) {
+                // Some shell identities cannot raise scheduling priority.
+            }
             FileDescriptor hid = null;
             long releaseSpaceAt = 0;
             boolean nativeSession = false;
@@ -378,6 +405,7 @@ public final class PtrRelay {
                             body[4] == 0 && (body[2] != 0 || body[3] != 0)) {
                         // Merge only adjacent, complete, button-free mouse moves.
                         // Never read ahead across a key, wheel, release or click.
+                        int merged = 1;
                         for (int i = 0; i < 24 && input.available() >= 11; ++i) {
                             input.mark(11);
                             if (input.readInt() != 7 || input.readUnsignedByte() != 2 ||
@@ -389,12 +417,27 @@ public final class PtrRelay {
                             int dx = input.readByte(), dy = input.readByte();
                             int nx = body[2] + dx, ny = body[3] + dy;
                             if (input.readByte() != 0 || (dx == 0 && dy == 0) ||
+                                    dx * body[2] < 0 || dy * body[3] < 0 ||
                                     Math.abs(nx) > 127 || Math.abs(ny) > 127) {
                                 input.reset();
                                 break;
                             }
+                            ++merged;
                             body[2] = (byte)nx;
                             body[3] = (byte)ny;
+                        }
+                        // Split an isolated burst into at most two updates.
+                        // Never wait behind queued keys, clicks, or another move.
+                        if (merged > 1 && input.available() == 0 && hid != null &&
+                                (Math.abs(body[2]) >= 4 || Math.abs(body[3]) >= 4)) {
+                            byte[] first = body.clone();
+                            first[2] /= 2;
+                            first[3] /= 2;
+                            body[2] -= first[2];
+                            body[3] -= first[3];
+                            cursor.steer(first);
+                            cursor.move(hid, first[2], first[3]);
+                            if (input.available() == 0) Thread.sleep(3);
                         }
                         cursor.steer(body);
                     }
