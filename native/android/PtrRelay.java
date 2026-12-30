@@ -237,6 +237,12 @@ public final class PtrRelay {
             if ((edgeX | edgeY) != 0) {
                 boolean near = point != null && (edgeX == 0 || Math.abs(tx - point.x) < 127)
                         && (edgeY == 0 || Math.abs(ty - point.y) < 127);
+                // A large outward report accelerates the following movement
+                // along the seam even when the cursor is already clamped.
+                if (near) {
+                    if (edgeX != 0) edgeX = (int)Math.copySign(Math.min(127, Math.ceil(Math.abs(tx - point.x)) + 1), edgeX);
+                    if (edgeY != 0) edgeY = (int)Math.copySign(Math.min(127, Math.ceil(Math.abs(ty - point.y)) + 1), edgeY);
+                }
                 int count = near ? 1 : 6;
                 for (int i = 0; i < count; ++i) move(fd, edgeX, edgeY);
                 if (position != null) {
@@ -265,6 +271,8 @@ public final class PtrRelay {
             previousX = previousY = 0;
             long start = android.os.SystemClock.uptimeMillis();
             int fineSteps = 0;
+            double lastDx = 0, lastDy = 0;
+            boolean settled = false;
             for (int step = 0; step < 24 && metrics == m; step++) {
                 double dx = tx - point.x, dy = ty - point.y;
                 double error = Math.max(Math.abs(dx), Math.abs(dy));
@@ -277,6 +285,15 @@ public final class PtrRelay {
                 long elapsed = android.os.SystemClock.uptimeMillis() - start;
                 if (elapsed >= 32 || ((elapsed >= 10 || fineSteps >= 5) && pendingInput(stream)))
                     break;
+                // After an overshoot a single count can still travel many
+                // pixels. Let the velocity estimate settle before reversing.
+                if (!settled && error < 13 && gain > 4 &&
+                        (dx * lastDx < 0 || dy * lastDy < 0) && !pendingInput(stream)) {
+                    settled = true;
+                    java.util.concurrent.locks.LockSupport.parkNanos(900_000L);
+                }
+                lastDx = dx;
+                lastDy = dy;
                 int mx = step(dx, gain), my = step(dy, gain);
                 move(fd, mx, my);
                 android.graphics.PointF next = feedback(point);
@@ -320,6 +337,21 @@ public final class PtrRelay {
                 if (stream.available() > 0 || point == null) break;
                 Thread.sleep(2);
             }
+        }
+
+        // A late wireless burst should not hold a following key or reversal
+        // behind a fixed sleep. Resume when InputReader catches up or new
+        // traffic arrives, with a short deadline if feedback is unavailable.
+        void awaitBurst(DataInputStream stream) throws IOException {
+            if (stream.available() != 0) return;
+            long end = System.nanoTime() + 1_500_000L;
+            do {
+                java.util.concurrent.locks.LockSupport.parkNanos(250_000L);
+                if (stream.available() != 0) return;
+                if (display == null || display != metrics) return;
+                android.graphics.PointF p = read();
+                if (p == null || p.x != fromX || p.y != fromY) return;
+            } while (System.nanoTime() < end);
         }
 
         // Integrate logical deltas, including the desktop speed preference.
@@ -494,7 +526,7 @@ public final class PtrRelay {
                             body[3] -= first[3];
                             cursor.steer(first);
                             cursor.move(hid, first[2], first[3]);
-                            if (input.available() == 0) Thread.sleep(3);
+                            cursor.awaitBurst(input);
                         }
                         cursor.steer(body);
                     }

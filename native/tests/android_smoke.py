@@ -126,6 +126,11 @@ def main():
             time.sleep(0.4)
             def packet(op, data):
                 return struct.pack(">IBB", len(data) + 2, op, 1) + data
+            # Measure split reports in the kernel clock domain. Alternate
+            # signs so adjacent bursts cannot be mistaken for a single pair.
+            for i in range(20):
+                conn.sendall(packet(2, bytes([2, 0, 0, 4 if i % 2 else 252, 0])) * 3)
+                time.sleep(.09)
             # Same-direction samples may merge, but an immediate reversal
             # must not cancel to zero or eat the following heartbeat.
             for _ in range(3):
@@ -134,6 +139,14 @@ def main():
                 assert reader.readline(128) == b"pong\n"
                 time.sleep(.05)
             events = monitor.communicate(timeout=6)[0]
+            motion = [(float(t) * 1000, int(v, 16) >= 2**31) for t, v in
+                      re.findall(r"\[\s*([\d.]+)\].*REL_Y\s+([0-9a-fA-F]+)", events)]
+            gaps = sorted(t2 - t1 for (t1, a), (t2, b) in zip(motion, motion[1:]) if a == b)
+            if gaps:
+                print(f"Split reports n={len(gaps)} median={statistics.median(gaps):.2f}ms "
+                      f"p95={gaps[(95 * len(gaps) - 1) // 100]:.2f}ms")
+            else:
+                print("No split reports observed, burst timing unavailable")
             values = [int(v, 16) for v in re.findall(r"REL_X\s+([0-9a-fA-F]+)", events)]
             assert sum(0 < v < 2**31 for v in values) >= 3 and sum(v >= 2**31 for v in values) >= 3
             print("PASS: motion bursts, reversal and heartbeat boundary")
