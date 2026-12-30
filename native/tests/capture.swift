@@ -7,6 +7,11 @@ private var reports: [[UInt8]] = []
 // at a fake subscriber in this process.
 @main struct CaptureChecks {
   static func main() throws {
+    var dwell = EdgeDwell()
+    for i in 0..<5 { precondition(!dwell.allows(0, at: Double(i)/10)) }
+    precondition(dwell.allows(0, at: 0.5))
+    precondition(!dwell.allows(1, at: 0.55))
+    precondition(!dwell.allows(1, at: 1.2))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -25,6 +30,20 @@ private var reports: [[UInt8]] = []
     precondition(hub_ready(0) == 1)
     precondition(hub_bluetooth_name("mock", "Demo Tablet") == 1)
     precondition(String(cString: hub_name(0)) == "Demo Tablet")
+    hub_bt_display("mock", 2048, 1536, 320)
+    hub_tick()
+    precondition(hub_width(0) == 1024 && hub_height(0) == 768)
+    precondition(String(cString: hub_status(0)).contains("蓝牙 HID"))
+    precondition(hub_focus(0, 1023, 500) == 1)
+    precondition(String(cString: hub_channel(0)) == "蓝牙 HID")
+    precondition(reports.last == [2,0,127,0,0])
+    hub_overflow(20, -1)
+    precondition(reports.last == [2,0,20,255,0])
+    hub_bt_display("mock", 1536, 2048, 320)
+    precondition(hub_active() < 0 && hub_width(0) == 768)
+    hub_bt_display("mock", 1600, 1600, 320)
+    hub_tick()
+    reports.removeAll()
     precondition(hub_sync(0, 1) == 0)
     precondition(!String(cString: hub_log()).contains("ADB"))
     var x: Int32 = 0, y: Int32 = 0

@@ -167,8 +167,16 @@ public final class BluetoothProof extends Service {
                 signer.initSign(entry.getPrivateKey());
                 signer.update("PtrRelay/1 BR-EDR AES128 SC".getBytes("US-ASCII"));
                 signer.update(challenge);
+                android.util.DisplayMetrics m = new android.util.DisplayMetrics();
+                getSystemService(android.hardware.display.DisplayManager.class)
+                        .getDisplay(android.view.Display.DEFAULT_DISPLAY).getRealMetrics(m);
+                byte[] display = java.nio.ByteBuffer.allocate(7).put((byte) 2)
+                        .putShort((short) m.widthPixels).putShort((short) m.heightPixels)
+                        .putShort((short) m.densityDpi).array();
+                signer.update(display);
                 byte[] signature = signer.sign();
                 ByteArrayOutputStream frame = new ByteArrayOutputStream();
+                frame.write(display);
                 frame.write(pub.length); frame.write(pub);
                 frame.write(signature.length); frame.write(signature);
                 if (current != socket) break;

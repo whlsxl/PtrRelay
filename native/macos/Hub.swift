@@ -13,6 +13,7 @@ private func readPasteboard() -> UnsafePointer<CChar>? {
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
   let id: String, name: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
+  let channel: String
   let syncing: Bool, uhid: Bool
   let side: Int32, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat
   init(_ i: Int32) {
@@ -27,6 +28,7 @@ struct Device: Identifiable, Equatable {
     row = i
     edge = hub_edge(i)
     uhid = hub_uhid(i) == 1
+    channel = String(cString: hub_channel(i))
     syncing = hub_sync_row() == i
     state = String(cString: hub_status(i))
       + (hub_aligned(i) == 1 ? " · 入屏已校准" : "")
@@ -314,6 +316,7 @@ struct Arrangement: View {
           ForEach(devices) { d in
             let r = rect(d)
             VStack(spacing: 4) {
+              if !d.channel.isEmpty { Text(d.channel).font(.caption2) }
               Text(d.name).font(.headline).lineLimit(1).minimumScaleFactor(0.65)
               Text("#\(d.edge + 1) · \(Int(d.width)) × \(Int(d.height))").font(.caption).lineLimit(1)
             }.padding(.horizontal, 5).foregroundStyle(.white)
@@ -349,6 +352,7 @@ struct Dashboard: View {
   @State private var selection: Int? = 0
   @State private var detail: Device?
   @State private var mode = pref("mode")
+  @StateObject private var setup = SetupHost()
   @ObservedObject private var radio = Radio.shared
   @State private var host = pref("host")
   @State private var port = pref("port")
@@ -448,14 +452,27 @@ struct Dashboard: View {
   }
   @State private var autoStart = pref("autostart") == "1"
   @State private var detect = pref("autoUSB") == "1"
+  @State private var sticky = pref("sticky") == "1"
   @State private var invert = pref("invert") == "1"
   var settings: some View {
     VStack(alignment: .leading, spacing: 14) {
+      GroupBox {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Button(setup.running ? "停止发布" : "同步 Pad 信息") {
+              if setup.running { setup.stop() } else { setup.start() }
+            }
+            Text(setup.message).monospacedDigit()
+          }
+          Text("在 Pad 选择主机并核对验证码。授权 ADB 后选自动（USB 优先、Wi-Fi 回退），仅配对蓝牙时选仅蓝牙。保存设置后再启动。").font(.caption)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      }
       GroupBox {
         VStack(alignment: .leading, spacing: 10) {
           Toggle("蓝牙键鼠", isOn: Binding(get: { radio.active }, set: { radio.enable($0) }))
             .toggleStyle(.switch)
           Text(radio.status).font(.callout)
+          if let display = radio.display { Text((radio.fingerprint == nil ? "蓝牙 HID · " : "待确认 Pad · ") + display.label) }
           if let code = radio.fingerprint {
             Text("Pad 验证指纹  " + code).monospaced()
             Button("与 Pad 一致，允许此设备") { radio.confirmPad(code) }.buttonStyle(.borderedProminent)
@@ -531,6 +548,7 @@ struct Dashboard: View {
       }
       Toggle("启动时开启服务", isOn: $autoStart)
       Toggle("自动检测 USB", isOn: $detect)
+      Toggle("边缘粘滞 · 持续向外推动 0.5 秒后跨屏", isOn: $sticky)
       Toggle("反向滚动", isOn: $invert)
       Button("保存设置") {
         guard let p = UInt16(port), let u = UInt16(uhid), p > 0, u > 0 else {
@@ -541,6 +559,7 @@ struct Dashboard: View {
         for (k, v) in [
           "mode": mode, "host": host, "port": port, "name": name, "uhid": uhid, "lock": lock,
           "autostart": autoStart ? "1" : "0", "autoUSB": detect ? "1" : "0",
+          "sticky": sticky ? "1" : "0",
           "invert": invert ? "1" : "0",
         ] { hub_set(k, v) }
         status = "设置已保存"

@@ -23,6 +23,10 @@ struct ReportQueue {
        last.bytes[0] == report.bytes[0], last.bytes[3] == 0 {
       for axis in 1...2 {
         let total = Int(Int8(bitPattern: last.bytes[axis])) + Int(Int8(bitPattern: report.bytes[axis]))
+        if Int(Int8(bitPattern: last.bytes[axis])) * Int(Int8(bitPattern: report.bytes[axis])) < 0 {
+          enqueue(report)
+          return
+        }
         guard abs(total) <= 127 else { enqueue(report); return }
         last.bytes[axis] = UInt8(bitPattern: Int8(total))
       }

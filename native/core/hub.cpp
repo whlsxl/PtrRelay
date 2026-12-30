@@ -57,6 +57,7 @@ struct Device {
   uint64_t pingAt = 0, lastReply = 0;
   bool heartbeat = false;
   int edgeMask = 0;
+  uint64_t nextEdge = 0;
   Bytes lastMove;
   void flushMove() {
     if (!lastMove.empty()) {
@@ -65,8 +66,12 @@ struct Device {
         int x = u16(lastMove, 4), y = u16(lastMove, 6);
         int mask = (x == 0 ? 1 : x == width-1 ? 2 : 0) |
                    (y == 0 ? 4 : y == height-1 ? 8 : 0);
-        if (mask & ~edgeMask)
+        // A busy Android reader may stop the first correction for queued
+        // input. Retry only while new motion still points at this boundary.
+        if ((mask & ~edgeMask) || (mask && now() >= nextEdge)) {
           phone->send(command(10, word(x) + word(y) + word(width) + word(height)));
+          nextEdge = now() + 50;
+        }
         edgeMask = mask;
       }
       lastMove.clear();
@@ -109,6 +114,7 @@ struct Device {
   int edge = 0, width = 800, height = 800, delay = 1;
   int side = -1, offset = 0, mm = 0;
   string anchor;
+  string pixels;
   bool manualSize = false;
   double speed = 1;
   bool enabled = true, ready = false, online = false, opening = false;
@@ -257,6 +263,13 @@ struct Device {
       phone->send(command(8, word(x) + word(y) + word(width) + word(height)));
     }
     input.event(b, direct() && phone ? 1.0 : speed, prefs["invert"] == "1");
+    // Only for a verified tablet reporting its display. Bias the relative
+    // pointer toward the entry edge, without changing the logical position.
+    if (direct() && op == "CINN" && ble && !phone && !pixels.empty() && !input.buttons) {
+      int dx = input.x == 0 ? -127 : input.x == width - 1 ? 127 : 0;
+      int dy = input.y == 0 ? -127 : input.y == height - 1 ? 127 : 0;
+      if (dx || dy) input.event("DMRM" + word(dx * 6) + word(dy * 6), 1.0, false);
+    }
   }
   void tick() {
     flushMove();
@@ -283,8 +296,9 @@ struct Device {
     if (direct()) {
       ready = phone ? heartbeat : (usb || ble);
       state = ready ? "已连接" : "等待心跳";
-      if (ready && prefs["mode"] == "Auto")
-        state += phone ? (wired ? " · USB" : " · Wi-Fi") : " · 蓝牙";
+      if (ready && (phone || ble))
+        state += phone ? (wired ? " · USB" : " · Wi-Fi") : " · 蓝牙 HID";
+      if (ready) state += pixels;
       return;
     }
     if (peer) {
@@ -449,6 +463,7 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
           std::istringstream dims(line.substr(8));
           if ((dims >> w >> h >> dpi) && w > 0 && h > 0 && w <= 32767 &&
               h <= 32767 && dpi >= 80 && dpi <= 1280) {
+            d->pixels = " · " + std::to_string(w) + "×" + std::to_string(h);
             if (d->manualSize)
               continue;
             auto logical = [dpi](int px) {
@@ -588,6 +603,8 @@ void scanADB() {
       auto d = add(id);
       if (!d)
         continue;
+      d->wired = serial.find(':') == string::npos &&
+                 serial.find("_adb-tls-connect") == string::npos;
       if (d->name.empty()) {
         string field;
         while (row >> field)
@@ -1028,6 +1045,32 @@ int hub_cross(int side, int offset, int *x, int *y) {
   *y = hit->y;
   return int(hit->index) - 1;
 }
+const char *hub_channel(int row) {
+  auto d = at(row);
+  if (!d || !d->online) return "";
+  if (d->phone) return d->wired ? "USB" : "Wi-Fi";
+  if (d->ble) return "蓝牙 HID";
+  return d->usb ? "USB AOA" : "";
+}
+void hub_bt_display(const char *id, int w, int h, int dpi) {
+  auto d = find("BLE " + string(id));
+  if (!d || !d->ble || d->phone || w < 1 || h < 1 || w > 32767 ||
+      h > 32767 || dpi < 80 || dpi > 1280) return;
+  d->pixels = " · " + std::to_string(w) + "×" + std::to_string(h);
+  if (d->manualSize) return;
+  auto logical = [dpi](int px) {
+    return std::clamp(int(std::round(px * 160.0 / dpi)), 1, 32767);
+  };
+  if (d->width == logical(w) && d->height == logical(h)) return;
+  d->stop();
+  d->width = logical(w);
+  d->height = logical(h);
+}
+void hub_overflow(int dx, int dy) {
+  if (hub_active() >= 0 && focused->ble && !focused->phone)
+    focused->deliver("DMRM" + word(std::clamp(dx, -127, 127)) +
+                     word(std::clamp(dy, -127, 127)));
+}
 void hub_motion(int x, int y) {
   if (hub_active() >= 0) focused->deliver("DMMV" + word(x) + word(y));
 }
@@ -1328,6 +1371,7 @@ void hub_ble(const char *id, int connected,
     d->detach();
     return;
   }
+  d->pixels.clear();
   d->ble = send;
   d->online = true;
 }

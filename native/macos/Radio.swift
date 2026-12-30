@@ -5,6 +5,7 @@ import IOBluetooth
 
 final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBluetoothL2CAPChannelDelegate {
   static let shared = Radio()
+  @Published private(set) var display: PadScreen?
   private let proof = PadProof()
   private var viaPad = false
   @Published private(set) var fingerprint: String?
@@ -40,6 +41,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   private var registered = false
   private var opening = false
   private var lastKeyboard: TimeInterval = 0
+  private var nextKeyboard: TimeInterval = 0
   private var nextMotion: TimeInterval = 0
   private var scheduled = false
   private var writeID = 0
@@ -135,10 +137,12 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
 
   func disconnect(_ reason: String = "已断开，等待蓝牙连接") {
     viaPad = false
+    display = nil
     proof.clear()
     fingerprint = nil
     capsLED = nil
     session = UUID()
+    nextKeyboard = 0
     nextMotion = 0
     scheduled = false
     checking = false
@@ -284,6 +288,8 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       proof.clear()
       if fingerprint != nil { fingerprint = nil }
     }
+    let current = proof.code != nil ? proof.screen : nil
+    if current != display { display = current }
     guard remote != nil else { return }
     if viaPad && !proof.valid(remote?.addressString) {
       disconnect("Pad 验证已中断，已停止发送")
@@ -336,6 +342,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       enqueue(.init(index: 0, bytes: ReportQueue.neutral(0)))
       status = (pref("mode") == "Auto" ? "蓝牙备用已就绪 · " : "蓝牙已连接 · ") + name
     }
+    if viaPad, proof.valid(remote?.addressString), let display { hub_bt_display(key, display.width, display.height, display.dpi) }
   }
   private func write(_ data: NSData, to channel: IOBluetoothL2CAPChannel) -> Bool {
     writeID = writeID == Int.max ? 1 : writeID + 1
@@ -360,11 +367,12 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
         first.bytes[3] == 0 && (first.bytes[1] != 0 || first.bytes[2] != 0)
       let caps = first.index == 0 && first.bytes.dropFirst(2).contains(57)
       if caps { nextMotion = max(nextMotion, lastKeyboard + 0.06) }
-      if clock < nextMotion && ((motion && queue.pending.count == 1) || first.index == 0) {
+      let deadline = first.index == 0 ? max(nextKeyboard, nextMotion) : nextMotion
+      if clock < deadline && ((motion && queue.pending.count == 1) || first.index == 0) {
         if !scheduled {
           scheduled = true
           let token = session
-          DispatchQueue.main.asyncAfter(deadline: .now() + max(0, nextMotion - clock)) {
+          DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - clock)) {
             guard token == self.session else { return }
             self.scheduled = false
             self.pump()
@@ -372,7 +380,10 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
         }
         return
       }
-      if motion { nextMotion = clock + 0.035 }
+      if motion {
+        nextMotion = clock + 0.008
+        nextKeyboard = clock + 0.035
+      }
       // A Caps Lock tap contains two immediately adjacent keyboard reports.
       // Give the receiver a distinct down interval before sending neutral.
       if first.index == 0 { lastKeyboard = clock }

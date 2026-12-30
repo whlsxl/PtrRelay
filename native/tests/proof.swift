@@ -28,6 +28,14 @@ import CryptoKit
     corrupt[wire.count-1] ^= 1
     reject(corrupt, challenge)
     reject(Data(repeating: 1, count: 201), challenge)
+    let screen = Data([2, 8, 0, 6, 0, 1, 64])
+    let signed = try signer.signature(for: message + screen).derRepresentation
+    var v2 = screen + Data([91]) + pub + Data([UInt8(signed.count)]) + signed
+    var parser = ProofFrame()
+    for byte in v2 { _ = try parser.consume(Data([byte]), challenge: challenge) }
+    precondition(parser.screen?.width == 2048 && parser.screen?.dpi == 320)
+    v2[1] ^= 1
+    reject(v2, challenge)
     let link = PadProof()
     link.confirm("untrusted")
     precondition(!link.valid("peer") && !link.valid(nil))

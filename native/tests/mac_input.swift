@@ -58,6 +58,10 @@ import Foundation
     var order = [Int]()
     q.drain { order.append($0.index); return true }
     precondition(order == [1,0,0,1] && q.pending.isEmpty)
+    q.append(motion)
+    q.append(.init(index: 1, bytes: Data([0,252,1,0])))
+    precondition(q.pending.count == 2)
+    q.discard(1)
     for _ in 0...128 { q.append(release) }
     precondition(q.pending.map { $0.bytes.count } == [8,4,2,8])
     q.discard(0)

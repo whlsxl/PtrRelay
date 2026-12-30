@@ -2,13 +2,32 @@ import Foundation
 import IOBluetooth
 import CryptoKit
 
+struct PadScreen: Equatable {
+  let width, height, dpi: Int32
+  var label: String { "\(width) × \(height) · \(dpi) dpi" }
+  init?(_ data: Data) {
+    guard data.count == 7, data[0] == 2 else { return nil }
+    func number(_ i: Int) -> Int32 { Int32(data[i]) * 256 + Int32(data[i+1]) }
+    width = number(1)
+    height = number(3)
+    dpi = number(5)
+    guard (1...32767).contains(width), (1...32767).contains(height),
+          (80...1280).contains(dpi) else { return nil }
+  }
+}
+
 struct ProofFrame {
+  private(set) var screen: PadScreen?
   private var bytes = Data()
   mutating func consume(_ part: Data, challenge: Data) throws -> Data? {
     guard challenge.count == 32, bytes.count + part.count <= 200 else { throw CocoaError(.fileReadCorruptFile) }
     bytes += part
     guard let size = bytes.first else { return nil }
-    let n = Int(size)
+    let offset = size == 2 ? 7 : 0
+    guard bytes.count > offset else { return nil }
+    let header = bytes.prefix(offset)
+    let bytes = Data(self.bytes.dropFirst(offset))
+    let n = Int(bytes[0])
     guard n == 91 else { throw CocoaError(.fileReadCorruptFile) }
     guard bytes.count > n+1 else { return nil }
     let end = n+2+Int(bytes[n+1])
@@ -17,8 +36,10 @@ struct ProofFrame {
     let pub = bytes.subdata(in: 1..<(1+n))
     let key = try P256.Signing.PublicKey(derRepresentation: pub)
     let sig = try P256.Signing.ECDSASignature(derRepresentation: bytes.suffix(from: n+2))
-    guard key.isValidSignature(sig, for: Data("PtrRelay/1 BR-EDR AES128 SC".utf8) + challenge)
+    guard key.isValidSignature(sig, for: Data("PtrRelay/1 BR-EDR AES128 SC".utf8) + challenge + header)
       else { throw CocoaError(.fileReadCorruptFile) }
+    screen = PadScreen(header)
+    if offset != 0 && screen == nil { throw CocoaError(.fileReadCorruptFile) }
     return pub
   }
 }
@@ -37,6 +58,7 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
   private var challenge: NSData?
   private var frame = ProofFrame()
   private var next = 0.0, expires = 0.0
+  private(set) var screen: PadScreen?
   private var signer: Data?
   private var clock: Double { ProcessInfo.processInfo.systemUptime }
   private(set) var address: String?
@@ -112,6 +134,7 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
     channel = nil
     confirmed = false
     signer = nil
+    screen = nil
     address = nil
     challenge = nil
     _ = old?.setDelegate(nil)
@@ -143,6 +166,7 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
       guard let key = try frame.consume(Data(bytes: ptr, count: length), challenge: challenge as Data) else { return }
       guard clock < expires, signer == nil || signer == key else { clear(); return }
       message = "已取得 Pad 签名"
+      screen = frame.screen
       signer = key
       expires = clock + 2.5
       next = clock + 0.65

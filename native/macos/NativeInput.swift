@@ -17,7 +17,21 @@ final class InputLease {
   }
 }
 
+struct EdgeDwell {
+  private var side: Int32 = -1
+  private var start = 0.0, last = 0.0
+  mutating func allows(_ edge: Int32, at time: Double) -> Bool {
+    if side != edge || time - last > 0.16 {
+      side = edge
+      start = time
+    }
+    last = time
+    return time - start >= 0.5
+  }
+}
+
 final class NativeInput {
+  private var dwell = EdgeDwell()
   private var tap: CFMachPort?
   private var source: CFRunLoopSource?
   private var watchdog: DispatchSourceTimer?
@@ -102,6 +116,7 @@ final class NativeInput {
   }
 
   private func home() {
+    dwell = EdgeDwell()
     anchor = nil
     row = -1
     buttons = 0
@@ -169,6 +184,7 @@ final class NativeInput {
       anchor = point
     }
     fractionX = 0; fractionY = 0
+    dwell = EdgeDwell()
     row = target
     x = px
     y = py
@@ -180,7 +196,8 @@ final class NativeInput {
   private func cross(_ side: Int32, _ offset: Int32) -> Bool {
     var px: Int32 = 0, py: Int32 = 0
     let target = hub_cross(side, offset, &px, &py)
-    if target == -2 { return false }
+    if target == -2 { dwell = EdgeDwell(); return false }
+    if pref("sticky") == "1" && !dwell.allows(side, at: clock) { return false }
     if target >= 0 { return enter(target, px, py) }
     home()
     let bounds = CGDisplayBounds(CGMainDisplayID()).insetBy(dx: 6, dy: 6)
@@ -199,6 +216,8 @@ final class NativeInput {
     let dx = Int32(clamping: e.getIntegerValueField(.mouseEventDeltaX))
     let dy = Int32(clamping: e.getIntegerValueField(.mouseEventDeltaY))
     if row < 0 {
+      var eligible = false
+      defer { if !eligible { dwell = EdgeDwell() } }
       let p = e.location
       let b = CGDisplayBounds(CGMainDisplayID())
       if b.insetBy(dx: 12, dy: 12).contains(p) { armed = true; return false }
@@ -217,6 +236,7 @@ final class NativeInput {
       if side < 2 { probe.x += side == 0 ? -2 : 2 }
       else { probe.y += side == 2 ? -2 : 2 }
       if physicalScreens.contains(where: { $0.contains(probe) }) { return false }
+      eligible = true
       return cross(side, Int32(side < 2 ? p.y : p.x))
     }
     // Pin only while processing a remote motion. No periodic warp, so
@@ -236,11 +256,14 @@ final class NativeInput {
     fractionY -= Double(Int32(fractionY))
     x = max(0, min(w - 1, nx))
     y = max(0, min(h - 1, ny))
+    if locked || buttons != 0 || (nx == x && ny == y) { dwell = EdgeDwell() }
     if !locked && buttons == 0 {
       if nx < 0 && cross(0, y) || nx >= w && cross(1, y) ||
          ny < 0 && cross(2, x) || ny >= h && cross(3, x) { return true }
     }
     hub_motion(x, y)
+    // Relative HID may lag behind the logical boundary due to OS acceleration.
+    if nx != x || ny != y { hub_overflow(nx - x, ny - y) }
     return true
   }
   // Physical ANSI positions; the receiver's own IME interprets the HID keys.

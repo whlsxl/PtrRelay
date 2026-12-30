@@ -14,6 +14,7 @@ import android.view.*;
 import java.nio.charset.StandardCharsets;
 
 public final class RelayActivity extends Activity implements InputManager.InputDeviceListener {
+    private SetupClient setup;
     private InputManager devices;
     private TextView bluetooth;
     private final Runnable showProof = new Runnable() {
@@ -157,6 +158,7 @@ public final class RelayActivity extends Activity implements InputManager.InputD
     }
     @Override protected void onPause() {
         foreground = false;
+        if (setup != null) setup.cancel();
         if (bluetooth != null) bluetooth.removeCallbacks(showProof);
         updateWifi();
         devices.unregisterInputDeviceListener(this);
@@ -198,6 +200,10 @@ public final class RelayActivity extends Activity implements InputManager.InputD
         device = label("", 28);
         connection = label("", 19);
         detail = label("", 15);
+        TextView info = label("先在主机的连接设置点「同步 Pad 信息」。也可直接使用下方连接方式。", 15);
+        setup = new SetupClient(this, info);
+        action(row(), "发现局域网主机", setup::start);
+        label("可选其一或同时配置。已授权调试时主机选自动，未授权调试时配对蓝牙并选仅蓝牙。", 15);
         if (android.os.Build.VERSION.SDK_INT >= 37) {
             label("纯蓝牙键鼠", 21);
             label("Mac 选择「仅蓝牙」，开启蓝牙键鼠。系统配对后在此选择 Mac，再在 Mac 选「用 Pad 验证」，核对指纹。锁屏后需要重新连接。", 15);
