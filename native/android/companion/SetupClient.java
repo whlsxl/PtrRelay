@@ -22,6 +22,12 @@ final class SetupClient {
     private NsdManager.DiscoveryListener scan;
     private AlertDialog dialog;
     private Socket socket;
+
+    private static boolean local(InetAddress address) {
+        return address != null && !address.isLoopbackAddress() &&
+                (address.isSiteLocalAddress() || address.isLinkLocalAddress()
+                || (address instanceof Inet6Address && (address.getAddress()[0] & 254) == 252));
+    }
     private int generation;
     private final Runnable timeout = () -> finish("同步超时，请重新发现主机");
 
@@ -31,7 +37,7 @@ final class SetupClient {
         nsd = owner.getSystemService(NsdManager.class);
     }
 
-    void cancel() {
+    synchronized void cancel() {
         generation++;
         info.removeCallbacks(timeout);
         stopScan();
@@ -76,7 +82,7 @@ final class SetupClient {
             public void onServiceFound(NsdServiceInfo service) {
                 String name = service.getServiceName();
                 post(id, () -> {
-                    if (scan != this || !name.matches("PtrRelay-[0-9A-F]{4}") || hosts.size() >= 32) return;
+                    if (scan != this || name.trim().isEmpty() || name.matches(".*[\\p{Cc}\\p{Cf}].*") || hosts.size() >= 32) return;
                     if (hosts.put(name, service) == null) list.add(name);
                 });
             }
@@ -99,9 +105,7 @@ final class SetupClient {
                 }
                 public void onServiceResolved(NsdServiceInfo s) {
                     post(id, () -> {
-                        Socket connection = new Socket();
-                        socket = connection;
-                        new Thread(() -> handshake(id, connection, s)).start();
+                        new Thread(() -> connect(id, s), "PtrRelay-setup").start();
                     });
                 }
             });
@@ -116,13 +120,51 @@ final class SetupClient {
         return hash.digest(pad);
     }
 
-    private void handshake(int id, Socket c, NsdServiceInfo service) {
+    private void connect(int id, NsdServiceInfo service) {
+        List<InetAddress> addresses = android.os.Build.VERSION.SDK_INT >= 34
+                ? new ArrayList<>(service.getHostAddresses())
+                : new ArrayList<>(Collections.singletonList(service.getHost()));
+        addresses.removeIf(a -> !local(a));
+        addresses.sort(Comparator.comparingInt(a -> a instanceof Inet4Address ? 0 : 1));
+        if (addresses.isEmpty()) {
+            post(id, () -> finish("没有可用的局域网地址，请检查 Wi-Fi 和主机网络"));
+            return;
+        }
+        for (InetAddress address : addresses) {
+            Socket candidate = new Socket();
+            synchronized (this) {
+                if (generation != id) return;
+                socket = candidate;
+            }
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 33 && service.getNetwork() != null)
+                    service.getNetwork().bindSocket(candidate);
+                candidate.connect(new InetSocketAddress(address, service.getPort()), 2200);
+                handshake(id, candidate);
+                return;
+            } catch (IOException | RuntimeException failure) {
+                try { candidate.close(); } catch (IOException ignored) {}
+            }
+        }
+        post(id, () -> {
+            finish("连接超时，请检查 PtrRelay 的网络访问开关和主机发布状态");
+            dialog = new AlertDialog.Builder(owner).setTitle("发现了主机，但无法连接")
+                .setMessage("系统能发现主机时，仍可能限制应用联网。请在应用信息的网络或流量设置中允许 PtrRelay 访问网络，并确认主机仍在发布。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("查看应用信息", (d, n) -> {
+                    try {
+                        owner.startActivity(new android.content.Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.parse("package:" + owner.getPackageName())));
+                    } catch (android.content.ActivityNotFoundException ignored) {
+                        info.setText("请手动打开系统设置 → 应用 → PtrRelay");
+                    }
+                }).show();
+        });
+    }
+
+    private void handshake(int id, Socket c) {
         try {
-            InetAddress address = service.getHost();
-            if (address == null || !(address.isSiteLocalAddress() || address.isLinkLocalAddress()
-                    || (address instanceof Inet6Address && (address.getAddress()[0] & 254) == 252)))
-                throw new IOException();
-            c.connect(new InetSocketAddress(address, service.getPort()), 5000);
             c.setSoTimeout(6000);
             byte[] host = new byte[65];
             new DataInputStream(c.getInputStream()).readFully(host);
@@ -154,7 +196,7 @@ final class SetupClient {
                         new Thread(() -> send(id, c, key, m)).start();
                     }).show();
             });
-        } catch (Exception e) { post(id, () -> finish("连接失败，请重新发布主机")); }
+        } catch (Exception e) { post(id, () -> finish("主机握手中断，请重新发布并核对版本")); }
     }
 
     private void send(int id, Socket c, SecretKeySpec key, DisplayMetrics m) {

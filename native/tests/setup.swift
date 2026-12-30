@@ -4,6 +4,9 @@ import CryptoKit
 
 @main struct SetupTest {
   static func main() throws {
+    precondition(SetupHost.serviceName("  Desk One  ") == "Desk One")
+    precondition(SetupHost.serviceName(String(repeating: "桌", count: 30)).utf8.count == 63)
+    precondition(SetupHost.serviceName("") == SetupHost.serviceName(SetupHost.systemName))
     let host = SetupHost()
     func wait(_ condition: () -> Bool, line: Int = #line) {
       let end = Date().addingTimeInterval(5)

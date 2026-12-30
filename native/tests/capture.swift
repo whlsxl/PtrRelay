@@ -59,7 +59,8 @@ private var reports: [[UInt8]] = []
     // A normal return places the Mac cursor six points from the edge.
     // A reversal at the seam must not require a second trip into the screen.
     precondition(hub_center(0, 0) == 1)
-    let seam = NativeInput { _ in .success }
+    var buttonHeld = false
+    let seam = NativeInput(buttonHeld: { buttonHeld }) { _ in .success }
     let jump = CGEvent(keyboardEventSource: nil, virtualKey: 18, keyDown: true)!
     jump.flags = [.maskControl, .maskAlternate]
     precondition(seam.consume(.keyDown, jump) && hub_active() == 0)
@@ -71,7 +72,24 @@ private var reports: [[UInt8]] = []
       return seam.consume(.mouseMoved, e)
     }
     precondition(edge(8) && hub_active() == -1)
+    buttonHeld = true
+    precondition(!edge(-8) && hub_active() == -1)
+    buttonHeld = false
     precondition(edge(-8) && hub_active() == 0)
+    hub_set("sticky", "1")
+    for direction: Int64 in [8, -8] {
+      let before = hub_active()
+      let start = ProcessInfo.processInfo.systemUptime
+      repeat {
+        _ = edge(direction)
+        if hub_active() != before { break }
+        Thread.sleep(forTimeInterval: 0.01)
+      } while ProcessInfo.processInfo.systemUptime - start < 1
+      let elapsed = ProcessInfo.processInfo.systemUptime - start
+      precondition(hub_active() != before && elapsed >= 0.5 && elapsed < 0.7, "direction=\(direction) time=\(elapsed) before=\(before) after=\(hub_active()) fault=\(seam.fault)")
+      print("Sticky crossing", Int(elapsed*1000), "ms")
+    }
+    hub_set("sticky", "0")
     seam.stop()
     precondition(!edge(-8) && hub_active() == -1)
     precondition(hub_center(0, 3) == 1)
@@ -81,10 +99,10 @@ private var reports: [[UInt8]] = []
     precondition(!lease.check(0.81, renew: true))
     var pins = [CGPoint]()
     var failWarp = false
-    let input = NativeInput { point in
+    let input = NativeInput(warp: { point in
       pins.append(point)
       return failWarp ? .failure : .success
-    }
+    })
     func motion(_ dragged: Bool = false) -> Bool {
       let kind: CGEventType = dragged ? .leftMouseDragged : .mouseMoved
       let event = CGEvent(mouseEventSource: nil, mouseType: kind,

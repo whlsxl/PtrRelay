@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import SystemConfiguration
 import Network
 import CryptoKit
 
@@ -26,7 +27,22 @@ final class SetupHost: ObservableObject {
   #if SETUP_TEST
   var testPort: NWEndpoint.Port? { listener?.port }
   #endif
-  func start() {
+  static var systemName: String {
+    (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "PtrRelay"
+  }
+
+  static func serviceName(_ override: String) -> String {
+    let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
+    var name = ""
+    for ch in trimmed.isEmpty ? systemName : trimmed {
+      if ch.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) { continue }
+      if name.utf8.count + ch.utf8.count > 63 { break }
+      name.append(ch)
+    }
+    return name.isEmpty ? "PtrRelay" : name
+  }
+
+  func start(name override: String = "") {
     guard !running else { return }
     do {
       let params = NWParameters.tcp
@@ -38,7 +54,7 @@ final class SetupHost: ObservableObject {
       let server = try NWListener(using: params)
       listener = server
       #if !SETUP_TEST
-      let name = "PtrRelay-" + UUID().uuidString.prefix(4)
+      let name = Self.serviceName(override)
       server.service = .init(name: name, type: "_ptrrelay._tcp", domain: "local.")
       server.serviceRegistrationUpdateHandler = { [weak self, weak server] change in
         guard let self, let server, self.listener === server else { return }

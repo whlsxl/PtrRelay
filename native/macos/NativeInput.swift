@@ -41,7 +41,12 @@ final class NativeInput {
   private var anchor: CGPoint?
   private var physicalScreens: [CGRect] = []
   private let warp: (CGPoint) -> CGError
-  init(warp: @escaping (CGPoint) -> CGError = CGWarpMouseCursorPosition) {
+  private let buttonHeld: () -> Bool
+  init(buttonHeld: @escaping () -> Bool = {
+    CGEventSource.buttonState(.combinedSessionState, button: .left) ||
+      CGEventSource.buttonState(.combinedSessionState, button: .right)
+  }, warp: @escaping (CGPoint) -> CGError = CGWarpMouseCursorPosition) {
+    self.buttonHeld = buttonHeld
     self.warp = warp
   }
 
@@ -229,8 +234,7 @@ final class NativeInput {
       else if p.y < 1 && dy < 0 { side = 2 }
       else if p.y >= b.maxY - 1 && dy > 0 { side = 3 }
       else { return false }
-      guard !CGEventSource.buttonState(.combinedSessionState, button: .left),
-            !CGEventSource.buttonState(.combinedSessionState, button: .right) else { return false }
+      guard !buttonHeld() else { return false }
       // A physical monitor across this edge has priority.
       var probe = p
       if side < 2 { probe.x += side == 0 ? -2 : 2 }

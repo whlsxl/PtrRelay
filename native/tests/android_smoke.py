@@ -73,7 +73,8 @@ def main():
         reader = cleanup.enter_context(conn.makefile("rb"))
         if reader.readline(128) != f"device_id:{token}\n".encode():
             raise SystemExit("Unexpected handshake")
-        if not re.fullmatch(rb"display:[1-9]\d* [1-9]\d* [1-9]\d*\n", reader.readline(128)):
+        display = reader.readline(128)
+        if not re.fullmatch(rb"display:[1-9]\d* [1-9]\d* [1-9]\d*\n", display):
             raise SystemExit("Missing display metrics")
 
         def send(op, payload=b""):
@@ -96,6 +97,16 @@ def main():
                 raise SystemExit("Bring the PtrRelay test screen to the foreground")
         if args.edge:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            px, py, dpi = map(int, display[8:].split())
+            w, h = round(px * 160 / dpi), round(py * 160 / dpi)
+            for side, x, y in [("left", 0, h//2), ("right", w-1, h//2),
+                               ("top", w//2, 0), ("bottom", w//2, h-1)]:
+                send(8, struct.pack(">HHHH", x, y, w, h))
+                response = reader.readline(128).strip()
+                assert response in (b"cursor:ok", b"cursor:relative")
+                print(f"Edge {side} aligned={response == b'cursor:ok'}")
+                send(10, struct.pack(">HHHH", x, y, w, h))
+                time.sleep(.06)
             # Exercise both a stationary landing and input queued during alignment.
             # Measure the acknowledgement, not rendering time or cursor accuracy.
             for moving in (False, True):
@@ -103,7 +114,7 @@ def main():
                 exact = 0
                 for offset in (316, 516, 516, 510, 123, 788, 641, 641, 456, 465) * 2:
                     start = time.monotonic()
-                    send(8, struct.pack(">HHHH", 1291, offset, 1292, 914))
+                    send(8, struct.pack(">HHHH", w - 1, round(offset * (h - 1) / 913), w, h))
                     if moving:
                         time.sleep(.004)
                         send(2, bytes([2, 0, 248, 0, 0]))

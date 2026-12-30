@@ -352,6 +352,7 @@ struct Dashboard: View {
   @State private var selection: Int? = 0
   @State private var detail: Device?
   @State private var mode = pref("mode")
+  @AppStorage("discoveryName") private var discoveryName = ""
   @StateObject private var setup = SetupHost()
   @ObservedObject private var radio = Radio.shared
   @State private var host = pref("host")
@@ -459,8 +460,13 @@ struct Dashboard: View {
       GroupBox {
         VStack(alignment: .leading, spacing: 8) {
           HStack {
+            Text("局域网主机名")
+            TextField(SetupHost.systemName, text: $discoveryName)
+            Button("使用系统名称") { discoveryName = "" }
+          }.disabled(setup.running)
+          HStack {
             Button(setup.running ? "停止发布" : "同步 Pad 信息") {
-              if setup.running { setup.stop() } else { setup.start() }
+              if setup.running { setup.stop() } else { setup.start(name: discoveryName) }
             }
             Text(setup.message).monospacedDigit()
           }
