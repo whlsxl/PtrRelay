@@ -139,8 +139,8 @@ public final class RelayActivity extends Activity implements InputManager.InputD
         }
         connected = mouse;
         updateWifi();
-        connection.setText(keyboard && mouse ? "●  键鼠已接入" :
-                keyboard || mouse ? "●  仅部分输入设备可用" : "○  USB / 无线调试未连接");
+        connection.setText(keyboard && mouse ? "●  系统已识别 PtrRelay 键鼠" :
+                keyboard || mouse ? "●  仅部分输入设备可用" : "○  尚未检测到 PtrRelay 虚拟键鼠");
         connection.setTextColor(Color.parseColor(keyboard && mouse ? "#167455" : "#785512"));
         DisplayMetrics m = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(m);

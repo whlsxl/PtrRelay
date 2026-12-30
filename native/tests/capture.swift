@@ -8,10 +8,10 @@ private var reports: [[UInt8]] = []
 @main struct CaptureChecks {
   static func main() throws {
     var dwell = EdgeDwell()
-    for i in 0..<5 { precondition(!dwell.allows(0, at: Double(i)/10)) }
-    precondition(dwell.allows(0, at: 0.5))
-    precondition(!dwell.allows(1, at: 0.55))
-    precondition(!dwell.allows(1, at: 1.2))
+    for i in 0..<5 { precondition(!dwell.allows(0, target: 1, at: Double(i)/10)) }
+    precondition(dwell.allows(0, target: 1, at: 0.5))
+    precondition(!dwell.allows(1, target: 1, at: 0.55))
+    precondition(dwell.due(1.2) && !dwell.allows(1, target: 2, at: 1.2))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -81,6 +81,7 @@ private var reports: [[UInt8]] = []
       let before = hub_active()
       let start = ProcessInfo.processInfo.systemUptime
       repeat {
+        _ = edge(0)
         _ = edge(direction)
         if hub_active() != before { break }
         Thread.sleep(forTimeInterval: 0.01)
@@ -89,6 +90,19 @@ private var reports: [[UInt8]] = []
       precondition(hub_active() != before && elapsed >= 0.5 && elapsed < 0.7, "direction=\(direction) time=\(elapsed) before=\(before) after=\(hub_active()) fault=\(seam.fault)")
       print("Sticky crossing", Int(elapsed*1000), "ms")
     }
+    // One outward sample, then no mouseMoved events at the clamp.
+    _ = edge(8)
+    Thread.sleep(forTimeInterval: 0.52)
+    seam.finishDwell(at: nil)
+    precondition(hub_active() == -1)
+    _ = edge(-8)
+    Thread.sleep(forTimeInterval: 0.52)
+    seam.finishDwell(at: CGPoint(x: 40, y: 500))
+    precondition(hub_active() == -1)
+    _ = edge(-8)
+    Thread.sleep(forTimeInterval: 0.52)
+    seam.finishDwell(at: CGPoint(x: 0, y: 500))
+    precondition(hub_active() == 0)
     hub_set("sticky", "0")
     seam.stop()
     precondition(!edge(-8) && hub_active() == -1)

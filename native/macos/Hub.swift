@@ -74,18 +74,37 @@ final class Model: ObservableObject {
       indicator = nil
     }
   }
-  func start() {
+  @Published private(set) var secondsLeft = 0
+  private var trialEnd: Double?
+  private var crossed = false
+  private let originalADB = ProcessInfo.processInfo.environment["ADB_SERVER_SOCKET"]
+  func configureADB() {
+    if let port = UInt16(pref("adbServerPort")), port > 0 {
+      setenv("ADB_SERVER_SOCKET", "tcp:localhost:" + String(port), 1)
+    } else if let originalADB { setenv("ADB_SERVER_SOCKET", originalADB, 1) }
+    else { unsetenv("ADB_SERVER_SOCKET") }
+  }
+  func start(trial: Bool = false) {
+    guard !live, hub_running() == 0 else { return }
+    if trial && !pref("host").isEmpty { return }
     if pref("host").isEmpty && !input.start() {
       engineStatus = input.fault
       return
     }
     engineStatus = input.label
     hub_start(1)
+    if trial && hub_running() != 0 {
+      trialEnd = ProcessInfo.processInfo.systemUptime + 20
+      secondsLeft = 20
+    }
     if ["Bluetooth", "BluetoothADB"].contains(pref("mode")) && hub_running() != 0 { Radio.shared.enable(true) }
   }
   func stop(_ reason: String = "") {
     AutoRoutes.shared.reset()
     input.stop(reason)
+    trialEnd = nil
+    crossed = false
+    secondsLeft = 0
     showRemote(false)
     hub_start(0)
     Radio.shared.enable(false)
@@ -100,6 +119,7 @@ final class Model: ObservableObject {
     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("PtrRelay")
     hub_init(Bundle.main.resourcePath!, dir.path)
+    configureADB()
     if pref("mode") == "UHID" && pref("autoMigrated") != "1" && pref("host").isEmpty &&
         ProcessInfo.processInfo.environment["PTRRELAY_SERIAL"] == nil {
       hub_set("mode", "Auto")
@@ -144,6 +164,19 @@ final class Model: ObservableObject {
     hub_tick()
     if input.active && hub_running() == 0 { input.stop() }
     let time = ProcessInfo.processInfo.systemUptime
+    if let end = trialEnd {
+      let remote = hub_active() >= 0
+      if remote && !crossed {
+        crossed = true
+        trialEnd = min(end, time + 4)
+      }
+      let remaining = Int(ceil((trialEnd ?? end) - time))
+      if remaining <= 0 || (crossed && !remote) {
+        stop("限时测试结束，键鼠已归还本机")
+        return
+      }
+      if secondsLeft != remaining { secondsLeft = remaining }
+    }
     guard time >= nextRefresh else { return }
     nextRefresh = time + 0.16
     showRemote(input.active && hub_active() >= 0)
@@ -356,6 +389,7 @@ struct Dashboard: View {
   @StateObject private var setup = SetupHost()
   @ObservedObject private var radio = Radio.shared
   @State private var host = pref("host")
+  @State private var adbServerPort = pref("adbServerPort")
   @State private var port = pref("port")
   @State private var name = pref("name")
   @State private var uhid = pref("uhid")
@@ -375,6 +409,12 @@ struct Dashboard: View {
             HStack {
               Text(["设备布局", "连接设置", "诊断日志"][selection ?? 0]).font(.title.bold())
               Spacer()
+              if model.secondsLeft > 0 {
+                Text("限时测试 · \(model.secondsLeft) 秒").monospacedDigit()
+              } else if !model.live && pref("host").isEmpty {
+                Button("限时测试 20 秒") { model.start(trial: true) }
+                  .help("进入远端最多 4 秒，回到本机立即结束。Control + Option + Esc 紧急停止。")
+              }
               Button("刷新") { hub_refresh() }
               Button(model.live ? "停止服务" : "启动服务") {
                 if model.live {
@@ -407,11 +447,26 @@ struct Dashboard: View {
               Text(model.log).font(.body.monospaced()).textSelection(.enabled)
             } else {
               Text(model.log.components(separatedBy: "\n").first ?? "").foregroundStyle(.secondary)
+              if !model.devices.contains(where: { $0.ready }) {
+                HStack {
+                  VStack(alignment: .leading, spacing: 3) {
+                    if let screen = setup.preview {
+                      Text("最近同步的 Pad · " + screen.label + " · 键鼠未连接").bold()
+                    }
+                    Text(pref("mode") == "Bluetooth"
+                      ? "仅蓝牙模式正在等待 HID 连接。使用 USB 或无线调试时，请在连接设置中选自动并保存。"
+                      : "同步尺寸后仍需连接键鼠。自动模式需要主机已获 USB 或无线调试授权。")
+                      .font(.caption)
+                  }
+                  Spacer()
+                  if setup.preview != nil { Button("清除预览") { setup.forget() } }
+                  Button("连接设置") { selection = 1 }
+                }
+              }
               if host.isEmpty {
                 Arrangement(canvasHeight: max(300, panel.size.height - 310), model: model)
                 Text("⌃⌥ Esc 紧急停止 · ⌃⌥ Home 返回本机 · ⌃⌥ 1–4 切换设备 · ⌃⌥ K 切换远端大写锁定").font(.callout)
               }
-              if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置配对蓝牙键鼠。") }
               ForEach(model.devices) { device in
                 Divider()
                 HStack {
@@ -550,14 +605,19 @@ struct Dashboard: View {
         TextField("服务器端口", text: $port)
         TextField("客户端名", text: $name)
         TextField("UHID 端口", text: $uhid)
+        HStack {
+          Text("本机 ADB 服务端口")
+          TextField("默认 5037", text: $adbServerPort)
+        }
         TextField("锁鼠快捷键（如 Control+Alt+L）", text: $lock)
       }
       Toggle("启动时开启服务", isOn: $autoStart)
       Toggle("自动检测 USB", isOn: $detect)
-      Toggle("边缘粘滞 · 持续向外推动 0.5 秒后跨屏", isOn: $sticky)
+      Toggle("边缘粘滞 · 推至边缘并停留 0.5 秒后跨屏", isOn: $sticky)
       Toggle("反向滚动", isOn: $invert)
       Button("保存设置") {
-        guard let p = UInt16(port), let u = UInt16(uhid), p > 0, u > 0 else {
+        guard let p = UInt16(port), let u = UInt16(uhid), p > 0, u > 0,
+              adbServerPort.isEmpty || (UInt16(adbServerPort) ?? 0) > 0 else {
           status = "端口范围为 1–65535"
           return
         }
@@ -565,9 +625,11 @@ struct Dashboard: View {
         for (k, v) in [
           "mode": mode, "host": host, "port": port, "name": name, "uhid": uhid, "lock": lock,
           "autostart": autoStart ? "1" : "0", "autoUSB": detect ? "1" : "0",
+          "adbServerPort": adbServerPort,
           "sticky": sticky ? "1" : "0",
           "invert": invert ? "1" : "0",
         ] { hub_set(k, v) }
+        model.configureADB()
         status = "设置已保存"
       }.disabled(model.live)
     }

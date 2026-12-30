@@ -7,7 +7,10 @@ import CryptoKit
     precondition(SetupHost.serviceName("  Desk One  ") == "Desk One")
     precondition(SetupHost.serviceName(String(repeating: "桌", count: 30)).utf8.count == 63)
     precondition(SetupHost.serviceName("") == SetupHost.serviceName(SetupHost.systemName))
-    let host = SetupHost()
+    let suite = UUID().uuidString
+    let storage = UserDefaults(suiteName: suite)!
+    defer { storage.removePersistentDomain(forName: suite) }
+    let host = SetupHost(storage: storage)
     func wait(_ condition: () -> Bool, line: Int = #line) {
       let end = Date().addingTimeInterval(5)
       while !condition() {
@@ -39,6 +42,10 @@ import CryptoKit
       if !valid { packet[12] ^= 1 }
       pad.send(content: packet, completion: .idempotent)
       wait { !host.running }
+      let restored = SetupHost(storage: storage)
+      precondition((restored.preview?.width == 2048) == valid)
+      restored.forget()
+      precondition(SetupHost(storage: storage).preview == nil)
       precondition(host.message.contains(valid ? "2048 × 1536" : "验证失败"))
     }
     print("PASS: loopback verification code, authenticated dimensions, rejection and cleanup")

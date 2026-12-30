@@ -8,6 +8,17 @@ import CryptoKit
 final class SetupHost: ObservableObject {
   @Published private(set) var message = "同一局域网 · 仅同步屏幕信息"
   @Published private(set) var running = false
+  private let storage: UserDefaults
+  @Published private(set) var preview: PadScreen?
+  private static let saved = "lastPadScreen"
+  init(storage: UserDefaults = .standard) {
+    self.storage = storage
+    preview = storage.data(forKey: Self.saved).flatMap(PadScreen.init)
+  }
+  func forget() {
+    storage.removeObject(forKey: Self.saved)
+    preview = nil
+  }
   private var listener: NWListener?
   private var peer: NWConnection?
   private var timeout: DispatchWorkItem?
@@ -124,9 +135,12 @@ final class SetupHost: ObservableObject {
       self.read(c, 35) { [weak self] bytes in
         let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: bytes), using: aes)
         guard let screen = PadScreen(plain) else { throw CocoaError(.fileReadCorruptFile) }
-        c.send(content: Data([1]), completion: .contentProcessed { [weak self] _ in
+        c.send(content: Data([1]), completion: .contentProcessed { [weak self] error in
           guard let self, self.peer === c else { return }
-          self.stop("Pad · " + screen.label + " · 请选择连接方式")
+          guard error == nil else { self.stop("同步确认失败，请重新发布"); return }
+          self.storage.set(plain, forKey: Self.saved)
+          self.preview = screen
+          self.stop("Pad · " + screen.label + " · 已同步尺寸")
         })
       }
     }

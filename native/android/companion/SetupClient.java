@@ -208,7 +208,7 @@ final class SetupClient {
                     .putShort((short)m.widthPixels).putShort((short)m.heightPixels)
                     .putShort((short)m.densityDpi).array()));
             if (c.getInputStream().read() != 1) throw new IOException();
-            post(id, () -> finish("屏幕信息已同步，请选择下方蓝牙或调试连接"));
+            post(id, () -> finish("仅屏幕尺寸已同步。键鼠需在主机选择自动或仅蓝牙并完成连接。"));
         } catch (Exception e) { post(id, () -> finish("同步中断，请重新发布主机")); }
     }
 }

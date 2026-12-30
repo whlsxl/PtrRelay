@@ -18,15 +18,17 @@ final class InputLease {
 }
 
 struct EdgeDwell {
-  private var side: Int32 = -1
-  private var start = 0.0, last = 0.0
-  mutating func allows(_ edge: Int32, at time: Double) -> Bool {
-    if side != edge || time - last > 0.16 {
+  private(set) var side: Int32 = -1
+  private(set) var target: Int32 = -2
+  private var start = 0.0
+  func due(_ time: Double) -> Bool { side >= 0 && time - start >= 0.5 }
+  mutating func allows(_ edge: Int32, target next: Int32, at time: Double) -> Bool {
+    if side != edge || target != next {
       side = edge
+      target = next
       start = time
     }
-    last = time
-    return time - start >= 0.5
+    return due(time)
   }
 }
 
@@ -173,7 +175,36 @@ final class NativeInput {
         return false
       }
     }
-    return true
+    if dwell.due(t) {
+      guard CGEvent.tapIsEnabled(tap: tap), AXIsProcessTrusted() else {
+        trip("输入监听不可用")
+        return false
+      }
+      finishDwell(at: row < 0 ? CGEvent(source: nil)?.location : nil)
+    }
+    return fault.isEmpty
+  }
+
+  // WindowServer can stop delivering mouseMoved once the cursor is clamped.
+  // Revalidate the seam on the existing input poll, without sleeping in the tap.
+  func finishDwell(at point: CGPoint?) {
+    guard dwell.due(clock) else { return }
+    let side = dwell.side
+    let offset: Int32
+    defer { dwell = EdgeDwell() }
+    guard !locked, buttons == 0, !buttonHeld(), !IsSecureEventInputEnabled(),
+          pref("sticky") == "1" else { return }
+    if row < 0 {
+      let b = CGDisplayBounds(CGMainDisplayID())
+      guard armed, let p = point, b.contains(p),
+            (side == 0 && p.x < 1) || (side == 1 && p.x >= b.maxX - 1) ||
+            (side == 2 && p.y < 1) || (side == 3 && p.y >= b.maxY - 1) else { return }
+      offset = Int32(side < 2 ? p.y : p.x)
+    } else {
+      guard hub_active() == row else { return }
+      offset = side < 2 ? y : x
+    }
+    _ = cross(side, offset)
   }
 
   private func enter(_ target: Int32, _ px: Int32, _ py: Int32) -> Bool {
@@ -202,7 +233,7 @@ final class NativeInput {
     var px: Int32 = 0, py: Int32 = 0
     let target = hub_cross(side, offset, &px, &py)
     if target == -2 { dwell = EdgeDwell(); return false }
-    if pref("sticky") == "1" && !dwell.allows(side, at: clock) { return false }
+    if pref("sticky") == "1" && !dwell.allows(side, target: target, at: clock) { return false }
     if target >= 0 { return enter(target, px, py) }
     home()
     let bounds = CGDisplayBounds(CGMainDisplayID()).insetBy(dx: 6, dy: 6)
@@ -233,7 +264,15 @@ final class NativeInput {
       else if p.x >= b.maxX - 1 && dx > 0 { side = 1 }
       else if p.y < 1 && dy < 0 { side = 2 }
       else if p.y >= b.maxY - 1 && dy > 0 { side = 3 }
-      else { return false }
+      else {
+        // A diagonal push includes samples with no normal component.
+        // Preserve an existing dwell without starting one on tangent motion.
+        eligible = !buttonHeld() && ((dx == 0 &&
+          ((dwell.side == 0 && p.x < 1) || (dwell.side == 1 && p.x >= b.maxX - 1))) ||
+          (dy == 0 &&
+          ((dwell.side == 2 && p.y < 1) || (dwell.side == 3 && p.y >= b.maxY - 1))))
+        return false
+      }
       guard !buttonHeld() else { return false }
       // A physical monitor across this edge has priority.
       var probe = p
@@ -260,7 +299,11 @@ final class NativeInput {
     fractionY -= Double(Int32(fractionY))
     x = max(0, min(w - 1, nx))
     y = max(0, min(h - 1, ny))
-    if locked || buttons != 0 || (nx == x && ny == y) { dwell = EdgeDwell() }
+    let stillAtEdge = (dwell.side == 0 && x == 0 && dx <= 0) ||
+      (dwell.side == 1 && x == w-1 && dx >= 0) ||
+      (dwell.side == 2 && y == 0 && dy <= 0) ||
+      (dwell.side == 3 && y == h-1 && dy >= 0)
+    if locked || buttons != 0 || !stillAtEdge { dwell = EdgeDwell() }
     if !locked && buttons == 0 {
       if nx < 0 && cross(0, y) || nx >= w && cross(1, y) ||
          ny < 0 && cross(2, x) || ny >= h && cross(3, x) { return true }
@@ -297,6 +340,7 @@ final class NativeInput {
       trip("主循环超时")
       return false
     }
+    if type != .mouseMoved { dwell = EdgeDwell() }
     if type.rawValue == 14 {
       guard row >= 0, hub_active() == row, let media = NSEvent(cgEvent: e),
             media.subtype.rawValue == 8 else { return false }

@@ -211,7 +211,7 @@ public final class PtrRelay {
             long end = System.nanoTime() + 3_000_000L;
             android.graphics.PointF point;
             do {
-                java.util.concurrent.locks.LockSupport.parkNanos(250_000L);
+                java.util.concurrent.locks.LockSupport.parkNanos(110_000L);
                 point = read();
                 if (point == null || before == null || point.x != before.x || point.y != before.y)
                     break;
@@ -283,14 +283,14 @@ public final class PtrRelay {
                 // When input is queued, allow a few fine corrections but
                 // do not trap the next real movement behind a slow reader.
                 long elapsed = android.os.SystemClock.uptimeMillis() - start;
-                if (elapsed >= 32 || ((elapsed >= 10 || fineSteps >= 5) && pendingInput(stream)))
+                if (elapsed >= 32 || ((elapsed >= 10 || fineSteps >= 10) && pendingInput(stream)))
                     break;
                 // After an overshoot a single count can still travel many
                 // pixels. Let the velocity estimate settle before reversing.
-                if (!settled && error < 13 && gain > 4 &&
-                        (dx * lastDx < 0 || dy * lastDy < 0) && !pendingInput(stream)) {
+                if (!settled && error < 13 &&
+                        (dx * lastDx < 0 || dy * lastDy < 0)) {
                     settled = true;
-                    java.util.concurrent.locks.LockSupport.parkNanos(900_000L);
+                    java.util.concurrent.locks.LockSupport.parkNanos(1_600_000L);
                 }
                 lastDx = dx;
                 lastDy = dy;
