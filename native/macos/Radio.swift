@@ -6,15 +6,109 @@ import IOBluetooth
 final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBluetoothL2CAPChannelDelegate {
   static let shared = Radio()
   @Published private(set) var display: PadScreen?
+  @Published private(set) var details = ""
+  @Published private(set) var canProbe = false
+  private var probing = false
   private let proof = PadProof()
+
+  // Only a short reversible mouse movement on the verified tablet. No tap.
+  func probePointer() {
+    guard canProbe, !probing else { return }
+    probing = true
+    let token = session
+    for i in 0..<32 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.08) {
+        guard self.session == token else { return }
+        if i == 31 { self.probing = false }
+        guard self.canProbe, self.viaPad, self.proof.valid(self.remote?.addressString),
+              self.ready, self.approved, hub_running() == 0 else { return }
+        self.enqueue(.init(index: 1, bytes: Data([0, i % 8 < 4 ? 3 : 253, 0, 0])))
+      }
+    }
+  }
   private var viaPad = false
   @Published private(set) var fingerprint: String?
   @Published private(set) var capsLED: Bool?
+  @Published private var trusted: PadSession?
+  private var retryUntil = 0.0, nextRetry = 0.0
+  private var standbyUntil: TimeInterval?
+  @Published private(set) var standbySeconds = 0
+
+  // hub_start(0) detaches every device, including its HID send callback.
+  // Only keep the already authenticated link, never a capture or input queue.
+  func stopService(keepPad: Bool) {
+    guard keepPad, hub_running() == 0, retryAllowed, !hid.suspended else {
+      enable(false)
+      return
+    }
+    registered = false
+    session = UUID()
+    probing = false
+    scheduled = false
+    nextKeyboard = 0
+    nextMotion = 0
+    queue = ReportQueue()
+    standbyUntil = clock + 90
+    for index in 0...2 {
+      enqueue(.init(index: index, bytes: ReportQueue.neutral(index)))
+    }
+    update()
+  }
+  private func endStandby() {
+    standbyUntil = nil
+    if standbySeconds != 0 { standbySeconds = 0 }
+  }
+  @Published private(set) var recovering = false
+  private var verifiedSession: PadSession? {
+    guard !recovering, ready, approved, viaPad, pref("mode") == "Bluetooth",
+          proof.valid(remote?.addressString) else { return nil }
+    return proof.identity
+  }
+  var canAuthorizeRetry: Bool { verifiedSession != nil }
+  var retryAllowed: Bool { trusted != nil && trusted == verifiedSession }
+  func setRetryAllowed(_ allow: Bool) {
+    guard let identity = verifiedSession else { return }
+    trusted = allow ? identity : nil
+  }
+  var canRetryTest: Bool { canProbe && retryAllowed }
+  func testRecovery() {
+    guard !probing, canRetryTest, hub_running() == 0 else { return }
+    proof.clear()
+    update()
+  }
+  private func lost(_ reason: String) {
+    guard standbyUntil == nil, let saved = trusted, active, pref("mode") == "Bluetooth" else { disconnect(reason); return }
+    let end = retryUntil == 0 ? clock + 90 : retryUntil
+    disconnect("蓝牙重连中 · 已归还本机")
+    trusted = saved
+    recovering = true
+    retryUntil = end
+    nextRetry = clock + 2
+  }
+  private func resumePad() {
+    guard let trusted, clock < retryUntil,
+          let device = paired.first(where: { $0.addressString == trusted.address }) else {
+      disconnect("重连已结束，请重新验证")
+      return
+    }
+    if viaPad { return }
+    if let code = proof.code {
+      guard proof.identity == trusted else {
+        disconnect("设备或会话已变化，请重新核对指纹")
+        return
+      }
+      fingerprint = code
+      confirmPad(code, reconnect: true)
+    } else if proof.address == nil && clock >= nextRetry {
+      nextRetry = clock + 5
+      proof.request(device, retry: true)
+    }
+  }
   func verifyPad(_ peer: IOBluetoothDevice) {
     guard available, remote == nil, pref("mode") == "Bluetooth" else { return }
     proof.request(peer)
   }
-  func confirmPad(_ code: String) {
+  func confirmPad(_ code: String, reconnect: Bool = false) {
     guard pref("mode") == "Bluetooth", code == fingerprint, code == proof.code,
           let peer = paired.first(where: { $0.addressString == proof.address }),
           remote == nil || remote?.addressString == proof.address else {
@@ -24,6 +118,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     proof.confirm(code)
     guard proof.valid(peer.addressString) else { return }
     fingerprint = nil
+    trusted = reconnect ? proof.identity : nil
     viaPad = true
     if remote == nil { connect(peer) } else { approve() }
   }
@@ -136,6 +231,13 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   }
 
   func disconnect(_ reason: String = "已断开，等待蓝牙连接") {
+    endStandby()
+    trusted = nil
+    recovering = false
+    retryUntil = 0
+    canProbe = false
+    probing = false
+    details = ""
     viaPad = false
     display = nil
     proof.clear()
@@ -190,7 +292,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       let result = device.isConnected() ? 0 : device.openConnection(nil, withPageTimeout: 0x2000, authenticationRequired: true)
       DispatchQueue.main.async {
         guard token == self.session else { return }
-        guard result == 0 else { self.disconnect("无法建立蓝牙连接，请检查平板是否在附近"); return }
+        guard result == 0 else { self.lost("无法建立蓝牙连接，请检查平板是否在附近"); return }
         if self.control == nil { self.open(17) }
       }
     }
@@ -200,12 +302,12 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     opening = true
     var channel: IOBluetoothL2CAPChannel?
     let result = remote.openL2CAPChannelAsync(&channel, withPSM: port, delegate: self)
-    guard result == 0, let channel else { disconnect("连接失败，请检查配对与输入设备开关"); return }
+    guard result == 0, let channel else { lost("连接失败，请检查配对与输入设备开关"); return }
     if port == 17 { control = channel } else { interrupt = channel }
   }
   func l2capChannelOpenComplete(_ channel: IOBluetoothL2CAPChannel!, status error: IOReturn) {
     guard channel != nil && (channel === control || channel === interrupt) else { return }
-    guard error == 0 else { disconnect("对端拒绝 HID 连接，请从平板蓝牙设置重新连接"); return }
+    guard error == 0 else { lost("对端拒绝 HID 连接，请从平板蓝牙设置重新连接"); return }
     if channel === control && interrupt == nil, let peer = remote {
       let token = session
       DispatchQueue.global().async {
@@ -222,7 +324,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     update()
   }
   @objc private func incoming(_ notification: IOBluetoothUserNotification, channel: IOBluetoothL2CAPChannel) {
-    guard !approved, active, listeners.contains(where: { $0 === notification }),
+    guard !recovering, !approved, active, listeners.contains(where: { $0 === notification }),
           let peer = channel.device, peer.addressString != nil, channel.isIncoming(),
           remote == nil || peer.addressString == remote?.addressString else { return }
     let isControl = channel.psm == 17
@@ -279,28 +381,49 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     return verifiedUntil > clock
   }
   func update() {
+    if active && record == nil && status == "正在检查蓝牙权限…", let manager,
+       manager.state != .unknown && manager.state != .resetting {
+      peripheralManagerDidUpdateState(manager)
+    }
     if available && pref("mode") == "Bluetooth" {
       proof.tick()
-      if remote == nil && !proof.message.isEmpty && status != proof.message { status = proof.message }
+      if recovering { resumePad() }
+      if !recovering && remote == nil && !proof.message.isEmpty && status != proof.message { status = proof.message }
       let code = proof.confirmed ? nil : proof.code
       if fingerprint != code { fingerprint = code }
-    } else if proof.address != nil {
+    } else if recovering { disconnect(); return } else if proof.address != nil {
       proof.clear()
       if fingerprint != nil { fingerprint = nil }
     }
+    if let deadline = standbyUntil {
+      guard clock < deadline, retryAllowed else {
+        disconnect("蓝牙会话已结束，请重新验证 Pad")
+        return
+      }
+      if hub_running() != 0 {
+        endStandby()
+      } else {
+        let remaining = max(1, Int(ceil(deadline - clock)))
+        if standbySeconds != remaining { standbySeconds = remaining }
+      }
+    }
     let current = proof.code != nil ? proof.screen : nil
     if current != display { display = current }
+    let label = proof.info?.label ?? ""
+    if details != label { details = label }
+    let probe = ready && approved && viaPad && proof.valid(remote?.addressString) && hub_running() == 0
+    if canProbe != probe { canProbe = probe }
     guard remote != nil else { return }
     if viaPad && !proof.valid(remote?.addressString) {
-      disconnect("Pad 验证已中断，已停止发送")
+      lost("Pad 验证已中断，已停止发送")
       return
     }
     if writes.values.contains(where: { clock - $0.time > 1 }) {
-      disconnect("蓝牙写入超时，已断开")
+      lost("蓝牙写入超时，已断开")
       return
     }
     guard ready else {
-      if clock - started > 30 { disconnect("蓝牙通道连接超时") }
+      if clock - started > 30 { lost("蓝牙通道连接超时") }
       return
     }
     guard approved else {
@@ -315,8 +438,10 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       }
       return
     }
+    if recovering { recovering = false; retryUntil = 0 }
     if hub_running() == 0 {
-      if status != "已配对 · 请启动服务" { status = "已配对 · 请启动服务" }
+      let message = standbySeconds > 0 ? "已停止接管 · 保留蓝牙连接" : "已配对 · 请启动服务"
+      if status != message { status = message }
       return
     }
     if !registered {
@@ -395,7 +520,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       hid.inputs[next.index] = next.bytes
       if !write(packet, to: interrupt) {
         DispatchQueue.main.async { [weak self] in
-          if self?.interrupt === interrupt { self?.disconnect("蓝牙发送失败") }
+          if self?.interrupt === interrupt { self?.lost("蓝牙发送失败") }
         }
         return
       }
@@ -405,11 +530,11 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
                                  status: IOReturn) {
     guard channel != nil, channel === interrupt || channel === control,
           let refcon, writes.removeValue(forKey: refcon) != nil else { return }
-    guard status == 0 else { disconnect("蓝牙写入失败"); return }
+    guard status == 0 else { lost("蓝牙写入失败"); return }
     pump()
   }
   func l2capChannelClosed(_ channel: IOBluetoothL2CAPChannel!) {
-    if channel != nil && (channel === control || channel === interrupt) { disconnect() }
+    if channel != nil && (channel === control || channel === interrupt) { lost("蓝牙已断开") }
   }
   func l2capChannelData(_ channel: IOBluetoothL2CAPChannel!, data ptr: UnsafeMutableRawPointer!,
                         length: Int) {

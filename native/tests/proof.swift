@@ -36,6 +36,20 @@ import CryptoKit
     precondition(parser.screen?.width == 2048 && parser.screen?.dpi == 320)
     v2[1] ^= 1
     reject(v2, challenge)
+    let v3 = Data([3,8,0,6,0,1,64,1,87]) + Data(repeating: 42, count: 16)
+    let sig3 = try signer.signature(for: message + v3).derRepresentation
+    var packet = v3 + Data([91]) + pub + Data([UInt8(sig3.count)]) + sig3
+    var frame3 = ProofFrame()
+    for byte in packet { _ = try frame3.consume(Data([byte]), challenge: challenge) }
+    precondition(frame3.screen?.width == 2048 && frame3.info?.rotation == 90)
+    precondition(frame3.info?.battery == 87 && frame3.info?.session.count == 16)
+    packet[8] ^= 1
+    reject(packet, challenge)
+    let session = PadSession("tablet", Data([1]), frame3.info?.session)
+    precondition(session != nil && session != PadSession("other", Data([1]), frame3.info?.session))
+    precondition(session != PadSession("tablet", Data([2]), frame3.info?.session))
+    precondition(session != PadSession("tablet", Data([1]), Data(repeating: 0, count: 16)))
+    precondition(PadSession("tablet", Data([1]), nil) == nil)
     let link = PadProof()
     link.confirm("untrusted")
     precondition(!link.valid("peer") && !link.valid(nil))

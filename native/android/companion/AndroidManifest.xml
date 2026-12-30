@@ -6,6 +6,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <application android:label="PtrRelay" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <service android:name=".PointerProbe" android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:label="PtrRelay · 8 秒鼠标诊断">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+        </service>
         <service android:name=".BluetoothProof" android:foregroundServiceType="connectedDevice" android:exported="false"/>
         <activity android:name=".RelayActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter>

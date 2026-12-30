@@ -16,14 +16,42 @@ struct PadScreen: Equatable {
   }
 }
 
+struct PadInfo: Equatable {
+  let session: Data
+  let rotation: Int
+  let battery: Int?
+  init?(_ header: Data) {
+    guard header.count == 25, header[0] == 3, header[7] < 4,
+          header[8] <= 100 || header[8] == 255 else { return nil }
+    rotation = Int(header[7]) * 90
+    battery = header[8] == 255 ? nil : Int(header[8])
+    session = Data(header.suffix(16))
+  }
+  var label: String {
+    "\(rotation)° · " + (battery.map { "电量 \($0)%" } ?? "电量未知")
+  }
+}
+
+struct PadSession: Equatable {
+  let address: String
+  let signer, id: Data
+  init?(_ address: String?, _ signer: Data?, _ id: Data?) {
+    guard let address, let signer, let id, id.count == 16 else { return nil }
+    self.address = address
+    self.signer = signer
+    self.id = id
+  }
+}
+
 struct ProofFrame {
+  private(set) var info: PadInfo?
   private(set) var screen: PadScreen?
   private var bytes = Data()
   mutating func consume(_ part: Data, challenge: Data) throws -> Data? {
     guard challenge.count == 32, bytes.count + part.count <= 200 else { throw CocoaError(.fileReadCorruptFile) }
     bytes += part
     guard let size = bytes.first else { return nil }
-    let offset = size == 2 ? 7 : 0
+    let offset = size == 3 ? 25 : (size == 2 ? 7 : 0)
     guard bytes.count > offset else { return nil }
     let header = bytes.prefix(offset)
     let bytes = Data(self.bytes.dropFirst(offset))
@@ -38,7 +66,11 @@ struct ProofFrame {
     let sig = try P256.Signing.ECDSASignature(derRepresentation: bytes.suffix(from: n+2))
     guard key.isValidSignature(sig, for: Data("PtrRelay/1 BR-EDR AES128 SC".utf8) + challenge + header)
       else { throw CocoaError(.fileReadCorruptFile) }
-    screen = PadScreen(header)
+    if size == 3 {
+      guard let metadata = PadInfo(header) else { throw CocoaError(.fileReadCorruptFile) }
+      info = metadata
+      screen = PadScreen(Data([2]) + header[1..<7])
+    } else { screen = PadScreen(header) }
     if offset != 0 && screen == nil { throw CocoaError(.fileReadCorruptFile) }
     return pub
   }
@@ -59,7 +91,8 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
   private var frame = ProofFrame()
   private var next = 0.0, expires = 0.0
   private(set) var screen: PadScreen?
-  private var signer: Data?
+  private(set) var info: PadInfo?
+  private(set) var signer: Data?
   private var clock: Double { ProcessInfo.processInfo.systemUptime }
   private(set) var address: String?
   private(set) var confirmed = false
@@ -67,6 +100,7 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
     guard let signer else { return nil }
     return SHA256.hash(data: signer).prefix(6).map { String(format: "%02X", $0) }.joined()
   }
+  var identity: PadSession? { PadSession(address, signer, info?.session) }
   func confirm(_ expected: String) {
     if expected == code && clock < expires { confirmed = true }
   }
@@ -85,7 +119,7 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
     // A stale ACL can preserve the previous RFCOMM port across SDP
     // queries. Only refresh the specific peer explicitly selected by the user.
     DispatchQueue.global().async {
-      let refresh = peer.isConnected()
+      let refresh = !retry && peer.isConnected()
       let ok = !refresh || peer.closeConnection() == 0
       DispatchQueue.main.asyncAfter(deadline: .now() + (refresh ? 2.5 : 0)) {
         guard request == self.generation else { return }
@@ -134,6 +168,7 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
     channel = nil
     confirmed = false
     signer = nil
+    info = nil
     screen = nil
     address = nil
     challenge = nil
@@ -165,6 +200,8 @@ final class PadProof: NSObject, IOBluetoothRFCOMMChannelDelegate {
     do {
       guard let key = try frame.consume(Data(bytes: ptr, count: length), challenge: challenge as Data) else { return }
       guard clock < expires, signer == nil || signer == key else { clear(); return }
+      guard signer == nil || info?.session == frame.info?.session else { clear(); return }
+      info = frame.info
       message = "已取得 Pad 签名"
       screen = frame.screen
       signer = key

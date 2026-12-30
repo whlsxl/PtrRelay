@@ -16,9 +16,14 @@ import java.nio.charset.StandardCharsets;
 public final class RelayActivity extends Activity implements InputManager.InputDeviceListener {
     private SetupClient setup;
     private InputManager devices;
-    private TextView bluetooth;
+    @Override public void dump(String prefix, java.io.FileDescriptor fd, java.io.PrintWriter out, String[] args) {
+        super.dump(prefix, fd, out, args);
+        out.println(prefix + "PointerProbe " + PointerProbe.result);
+    }
+    private TextView bluetooth, probeResult;
     private final Runnable showProof = new Runnable() {
         public void run() {
+            if (probeResult != null && !PointerProbe.result.contentEquals(probeResult.getText())) probeResult.setText(PointerProbe.result);
             String text = BluetoothProof.status;
             long remaining = BluetoothProof.waitingUntil - android.os.SystemClock.elapsedRealtime();
             if (remaining > 0) text += "  ·  剩余 " + ((remaining + 999) / 1000) + " 秒";
@@ -152,6 +157,7 @@ public final class RelayActivity extends Activity implements InputManager.InputD
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        if (probeResult != null) probeResult.setText(PointerProbe.result);
         if (bluetooth != null) showProof.run();
         devices.registerInputDeviceListener(this, null);
         refresh();
@@ -235,6 +241,12 @@ public final class RelayActivity extends Activity implements InputManager.InputD
         action(links, "连接设置", () -> settings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
         action(links, "键盘设置", () -> settings(Settings.ACTION_HARD_KEYBOARD_SETTINGS));
         label("开启无线调试或连接 USB，在桌面端选择 UHID 并启动服务。", 14);
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            label("可选诊断 · 仅验证跨应用鼠标坐标，不参与日常控制", 16);
+            label("开启后在系统设置中移动鼠标。8 秒内鼠标可能无法点击，触屏可用。诊断会自行关闭，仅显示统计。", 14);
+            action(row(), "打开无障碍设置", () -> settings(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            probeResult = label(PointerProbe.result, 14);
+        }
         label("文本中转", 21);
         label("在 Mac 设备详情开启同步后，复制的新文本将双向传输。", 16);
         field = new EditText(this);

@@ -107,6 +107,18 @@ private var reports: [[UInt8]] = []
     seam.stop()
     precondition(!edge(-8) && hub_active() == -1)
     precondition(hub_center(0, 3) == 1)
+    // Stopping discards the hub callback even when the HID link survives.
+    // Reattach the same endpoint on each start without restoring focus.
+    for _ in 0..<3 {
+      hub_start(0)
+      precondition(hub_active() == -1 && hub_ready(0) == 0)
+      hub_start(1)
+      hub_ble("mock", 1) { _, bytes, count in
+        reports.append(Array(UnsafeBufferPointer(start: bytes, count: Int(count))))
+      }
+      hub_tick()
+      precondition(hub_count() == 1 && hub_ready(0) == 1 && hub_active() == -1)
+    }
     let lease = InputLease(0)
     precondition(lease.check(0.3, renew: true))
     precondition(!lease.check(0.8, renew: false))
@@ -131,6 +143,13 @@ private var reports: [[UInt8]] = []
     }
     let chord: CGEventFlags = [.maskControl, .maskAlternate]
     precondition(!key(0))
+    precondition(key(18, chord))
+    // Opening the detail sheet stops just the input engine. The device
+    // must stay connected, without retaining focus across a slow dialog.
+    precondition(input.pauseForDetail())
+    precondition(hub_active() == -1 && hub_running() == 1 && hub_ready(0) == 1)
+    Thread.sleep(forTimeInterval: 0.55)
+    precondition(input.poll() && input.fault.isEmpty && !input.active && !key(0))
     precondition(key(18, chord))
     let caps = CGEvent(keyboardEventSource: nil, virtualKey: 57, keyDown: true)!
     caps.flags = .maskAlphaShift
@@ -163,10 +182,19 @@ private var reports: [[UInt8]] = []
     let event = CGEvent(source: nil)!
     precondition(!input.consume(.tapDisabledByTimeout, event) && hub_active() == -1)
     precondition(!key(0))
+    precondition(!input.pauseForDetail() && !input.fault.isEmpty)
     input.stop()
     precondition(key(18, chord))
     hub_ble("mock", 0, nil)
     precondition(!key(0) && hub_active() == -1 && !input.fault.isEmpty)
+    input.stop()
+    input.restoringPad = { true }
+    hub_ble("mock", 1) { _, _, _ in }
+    hub_tick()
+    precondition(key(18, chord))
+    hub_ble("mock", 0, nil)
+    precondition(!key(0) && hub_active() == -1 && input.fault.isEmpty)
+    input.restoringPad = { false }
     hub_start(0)
     hub_set("mode", "Auto")
     hub_set("uhid", "0")

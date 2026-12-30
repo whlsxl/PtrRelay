@@ -54,7 +54,7 @@ final class Model: ObservableObject {
   @Published var layoutValid = true
   @Published var primary = CGSize(width: 1440, height: 900)
   func updateScreen() {
-    if input.active { stop("显示器配置改变，已停止接管") }
+    if input.active || inputPaused { stop("显示器配置改变，已停止接管") }
     guard let frame = NSScreen.screens.first?.frame else { return }
     primary = frame.size
     hub_display(Int32(frame.width), Int32(frame.height))
@@ -63,6 +63,28 @@ final class Model: ObservableObject {
   @Published var routeStatus = ""
   @Published var engineStatus = ""
   private let input = NativeInput()
+  @Published private(set) var inputPaused = false
+
+  // SwiftUI may spend longer than the input lease presenting a sheet.
+  // Remove the tap before presentation, keeping the transport alive.
+  func prepareForDetail() {
+    guard input.active else { return }
+    guard input.pauseForDetail() else { stop(input.fault); return }
+    showRemote(false)
+    inputPaused = true
+    engineStatus = "跨屏已暂停，键鼠留在本机。关闭详情后可点「恢复跨屏」。"
+  }
+
+  func resumeInput() {
+    guard inputPaused, live, hub_running() != 0, pref("host").isEmpty else { return }
+    if let trialEnd, trialEnd <= ProcessInfo.processInfo.systemUptime {
+      stop("限时测试结束，键鼠已归还本机")
+      return
+    }
+    guard input.start() else { stop(input.fault); return }
+    inputPaused = false
+    engineStatus = input.label
+  }
   private var indicator: NSStatusItem?
   private func showRemote(_ remote: Bool) {
     if remote && indicator == nil {
@@ -99,7 +121,10 @@ final class Model: ObservableObject {
     }
     if ["Bluetooth", "BluetoothADB"].contains(pref("mode")) && hub_running() != 0 { Radio.shared.enable(true) }
   }
-  func stop(_ reason: String = "") {
+  func stop(_ reason: String = "", keepPad: Bool = false) {
+    let preserve = keepPad && reason.isEmpty && trialEnd == nil && input.fault.isEmpty &&
+      (input.active || inputPaused) && hub_running() != 0
+    inputPaused = false
     AutoRoutes.shared.reset()
     input.stop(reason)
     trialEnd = nil
@@ -107,7 +132,7 @@ final class Model: ObservableObject {
     secondsLeft = 0
     showRemote(false)
     hub_start(0)
-    Radio.shared.enable(false)
+    Radio.shared.stopService(keepPad: preserve)
     engineStatus = reason
     live = false
   }
@@ -119,6 +144,7 @@ final class Model: ObservableObject {
     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("PtrRelay")
     hub_init(Bundle.main.resourcePath!, dir.path)
+    input.restoringPad = { Radio.shared.recovering }
     configureADB()
     if pref("mode") == "UHID" && pref("autoMigrated") != "1" && pref("host").isEmpty &&
         ProcessInfo.processInfo.environment["PTRRELAY_SERIAL"] == nil {
@@ -133,7 +159,8 @@ final class Model: ObservableObject {
     for event in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                   NSWorkspace.sessionDidResignActiveNotification] {
       workspace.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
-        if self?.input.active == true { self?.stop("系统休眠或切换用户，已停止接管") }
+        if self?.input.active == true || self?.inputPaused == true { self?.stop("系统休眠或切换用户，已停止接管") }
+        else { Radio.shared.enable(false) }
       }
     }
     if !CommandLine.arguments.contains("--stopped") &&
@@ -162,7 +189,7 @@ final class Model: ObservableObject {
   func tick() {
     if !input.poll() { stop(input.fault); return }
     hub_tick()
-    if input.active && hub_running() == 0 { input.stop() }
+    if (input.active || inputPaused) && hub_running() == 0 { stop(); return }
     let time = ProcessInfo.processInfo.systemUptime
     if let end = trialEnd {
       let remote = hub_active() >= 0
@@ -220,6 +247,9 @@ struct Detail: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text(device.name).font(.title2.bold())
+      if model.inputPaused {
+        Text("键鼠已归还 Mac。关闭详情后，点「恢复跨屏」继续。").font(.caption)
+      }
       HStack {
         Text("逻辑尺寸")
         TextField("宽", text: $width)
@@ -415,10 +445,14 @@ struct Dashboard: View {
                 Button("限时测试 20 秒") { model.start(trial: true) }
                   .help("进入远端最多 4 秒，回到本机立即结束。Control + Option + Esc 紧急停止。")
               }
+              if model.inputPaused {
+                Button("恢复跨屏") { model.resumeInput() }
+                  .disabled(detail != nil || !model.devices.contains { $0.ready })
+              }
               Button("刷新") { hub_refresh() }
               Button(model.live ? "停止服务" : "启动服务") {
                 if model.live {
-                  model.stop()
+                  model.stop(keepPad: true)
                 } else if !AXIsProcessTrusted() && pref("host").isEmpty {
                   _ = AXIsProcessTrustedWithOptions(
                     [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
@@ -428,6 +462,12 @@ struct Dashboard: View {
                   model.start()
                 }
               }.buttonStyle(.borderedProminent)
+            }
+            if radio.standbySeconds > 0 {
+              HStack {
+                Text("键鼠已归还 Mac · 还可直接启动 \(radio.standbySeconds) 秒").monospacedDigit()
+                Button("断开蓝牙") { radio.disconnect() }
+              }
             }
             if !status.isEmpty { Text(status) }
             if !model.routeStatus.isEmpty { Text(model.routeStatus) }
@@ -490,7 +530,10 @@ struct Dashboard: View {
                       .toggleStyle(.switch).disabled(!device.ready)
                       .help("仅同步开启后复制的纯文本，断线后自动关闭。不要复制密码。")
                   }
-                  Button("详情") { detail = device }
+                  Button("详情") {
+                    model.prepareForDetail()
+                    detail = device
+                  }
                   if !device.ready && device.enabled { Button("重试") { hub_enable(device.row, 1) } }
                   Toggle(
                     "启用",
@@ -534,9 +577,29 @@ struct Dashboard: View {
             .toggleStyle(.switch)
           Text(radio.status).font(.callout)
           if let display = radio.display { Text((radio.fingerprint == nil ? "蓝牙 HID · " : "待确认 Pad · ") + display.label) }
+          if !radio.details.isEmpty { Text(radio.details).font(.caption) }
+          if radio.canAuthorizeRetry {
+            Toggle("本次会话自动重连（90 秒）", isOn: Binding(
+              get: { radio.retryAllowed }, set: { radio.setRetryAllowed($0) }))
+            Text(radio.retryAllowed ? "已允许重连。普通停服保留连接 90 秒，再次启动后请重新移入。" : "已关闭自动重连。开启后可测试断线恢复。")
+              .font(.caption)
+          }
+          if radio.canProbe || radio.canAuthorizeRetry {
+            HStack {
+              Button("测试 Pad 指针（仅移动）") { radio.probePointer() }.disabled(!radio.canProbe)
+              Button("测试断线重连") { radio.testRecovery() }.disabled(!radio.canRetryTest)
+            }
+            if !radio.canProbe { Text("请停止全局接管后再测试。").font(.caption) }
+            else if !radio.canAuthorizeRetry { Text("当前 Pad 未提供会话标识，请更新伴侣应用。").font(.caption) }
+          }
           if let code = radio.fingerprint {
             Text("Pad 验证指纹  " + code).monospaced()
-            Button("与 Pad 一致，允许此设备") { radio.confirmPad(code) }.buttonStyle(.borderedProminent)
+            HStack {
+              Button("一致，仅允许这次连接") { radio.confirmPad(code) }
+              if !radio.details.isEmpty {
+                Button("一致，允许本次会话自动重连（90 秒）") { radio.confirmPad(code, reconnect: true) }
+              }
+            }
           }
           if let caps = radio.capsLED {
             Text(caps ? "远端大写锁定已开启" : "远端大写锁定已关闭").font(.caption)
@@ -546,7 +609,9 @@ struct Dashboard: View {
               if radio.pending {
                 Button("允许此设备") { radio.approve() }.buttonStyle(.borderedProminent)
               }
-              if radio.connected {
+              if radio.recovering {
+                Button("取消重连") { radio.disconnect() }
+              } else if radio.connected {
                 Button("断开蓝牙") { radio.disconnect() }
               } else {
                 Button("配对新设备") { radio.pair() }
@@ -568,7 +633,7 @@ struct Dashboard: View {
               }
             }
           }
-          Text("在平板或手机的蓝牙设置中选择这台 Mac，核对配对码。iPhone 指针需开启辅助触控。蓝牙仅传键鼠。")
+          Text("在平板或手机的蓝牙设置中选择这台 Mac，核对配对码。iPhone 指针需开启辅助触控。HID 传键鼠，Pad 验证通道同步尺寸、旋转和电量。")
             .font(.caption).foregroundStyle(.secondary)
           if mode == "Auto" {
             Text("USB 优先，断开后转 Wi-Fi。可选已配对平板作为蓝牙备用，必须能验证加密。切换后请重新移入。").font(.caption)
@@ -621,7 +686,7 @@ struct Dashboard: View {
           status = "端口范围为 1–65535"
           return
         }
-        if pref("mode") != mode && radio.connected { radio.disconnect() }
+        if pref("mode") != mode { radio.disconnect() }
         for (k, v) in [
           "mode": mode, "host": host, "port": port, "name": name, "uhid": uhid, "lock": lock,
           "autostart": autoStart ? "1" : "0", "autoUSB": detect ? "1" : "0",

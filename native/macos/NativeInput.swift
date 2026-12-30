@@ -33,6 +33,7 @@ struct EdgeDwell {
 }
 
 final class NativeInput {
+  var restoringPad: () -> Bool = { false }
   private var dwell = EdgeDwell()
   private var tap: CFMachPort?
   private var source: CFRunLoopSource?
@@ -153,12 +154,23 @@ final class NativeInput {
     home()
   }
 
+  // Never service a pending edge crossing while entering a local dialog.
+  func pauseForDetail() -> Bool {
+    guard fault.isEmpty else { return false }
+    if let lease, !lease.check(clock, renew: false) {
+      trip("主循环超时")
+      return false
+    }
+    stop()
+    return true
+  }
+
   func poll() -> Bool {
     guard let tap else { return true }
     let t = clock
     if !fault.isEmpty { return false }
     guard lease?.check(t, renew: true) == true else { trip("主循环超时"); return false }
-    if row >= 0 && hub_active() != row && pref("mode") == "Auto" {
+    if row >= 0 && hub_active() != row && (pref("mode") == "Auto" || restoringPad()) {
       home()
       return true
     }
@@ -366,7 +378,7 @@ final class NativeInput {
       home()
       return true
     }
-    if row >= 0 && hub_active() != row && pref("mode") == "Auto" {
+    if row >= 0 && hub_active() != row && (pref("mode") == "Auto" || restoringPad()) {
       home()
       return false
     }
