@@ -205,6 +205,20 @@ public final class PtrRelay {
             }
         }
 
+        // InputReader applies UHID asynchronously. Wait for actual movement
+        // instead of sleeping a full frame across several correction steps.
+        private android.graphics.PointF feedback(android.graphics.PointF before) {
+            long end = System.nanoTime() + 3_000_000L;
+            android.graphics.PointF point;
+            do {
+                java.util.concurrent.locks.LockSupport.parkNanos(250_000L);
+                point = read();
+                if (point == null || before == null || point.x != before.x || point.y != before.y)
+                    break;
+            } while (System.nanoTime() < end);
+            return point;
+        }
+
         boolean align(FileDescriptor fd, byte[] body, DataInputStream stream) throws Exception {
             display = null;
             DisplayMetrics m = metrics;
@@ -221,12 +235,23 @@ public final class PtrRelay {
             // Wake it toward the entry edge, never toward the middle.
             android.graphics.PointF point = position == null ? null : read();
             if ((edgeX | edgeY) != 0) {
-                for (int i = 0; i < 6; ++i) move(fd, edgeX, edgeY);
-                Thread.sleep(4);
-                point = position == null ? null : read();
+                boolean near = point != null && (edgeX == 0 || Math.abs(tx - point.x) < 127)
+                        && (edgeY == 0 || Math.abs(ty - point.y) < 127);
+                int count = near ? 1 : 6;
+                for (int i = 0; i < count; ++i) move(fd, edgeX, edgeY);
+                if (position != null) {
+                    if (near) {
+                        // A clamped axis may already be at its destination.
+                        java.util.concurrent.locks.LockSupport.parkNanos(350_000L);
+                        point = read();
+                    } else {
+                        Thread.sleep(1);
+                        point = read();
+                    }
+                }
                 if (point == null) {
                     int span = edgeX != 0 ? m.widthPixels : m.heightPixels;
-                    for (int i = 6; i < Math.min(64, span / 127 + 1); ++i)
+                    for (int i = count; i < Math.min(64, span / 127 + 1); ++i)
                         move(fd, edgeX, edgeY);
                     return false;
                 }
@@ -238,7 +263,7 @@ public final class PtrRelay {
             aimX = tx;
             aimY = ty;
             previousX = previousY = 0;
-            long until = android.os.SystemClock.uptimeMillis() + 85;
+            long start = android.os.SystemClock.uptimeMillis();
             int fineSteps = 0;
             for (int step = 0; step < 24 && metrics == m; step++) {
                 double dx = tx - point.x, dy = ty - point.y;
@@ -247,12 +272,14 @@ public final class PtrRelay {
                 // A single HID count may cover multiple pixels. Do not oscillate
                 // indefinitely between the two nearest reachable positions.
                 if (error < 3 && ++fineSteps > 12) break;
-                if (android.os.SystemClock.uptimeMillis() >= until ||
-                        (step >= 4 && pendingInput(stream))) break;
+                // When input is queued, allow a few fine corrections but
+                // do not trap the next real movement behind a slow reader.
+                long elapsed = android.os.SystemClock.uptimeMillis() - start;
+                if (elapsed >= 32 || ((elapsed >= 10 || fineSteps >= 5) && pendingInput(stream)))
+                    break;
                 int mx = step(dx, gain), my = step(dy, gain);
                 move(fd, mx, my);
-                Thread.sleep(3);
-                android.graphics.PointF next = read();
+                android.graphics.PointF next = feedback(point);
                 if (next == null) return false;
                 double ratio = Math.hypot(next.x - point.x, next.y - point.y) / Math.hypot(mx, my);
                 if (ratio > 0) gain = Math.max(1., Math.min(12., ratio));

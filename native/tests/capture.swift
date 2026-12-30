@@ -37,6 +37,25 @@ private var reports: [[UInt8]] = []
       precondition((side < 2 ? y : x) == offset)
       hub_release()
     }
+    // A normal return places the Mac cursor six points from the edge.
+    // A reversal at the seam must not require a second trip into the screen.
+    precondition(hub_center(0, 0) == 1)
+    let seam = NativeInput { _ in .success }
+    let jump = CGEvent(keyboardEventSource: nil, virtualKey: 18, keyDown: true)!
+    jump.flags = [.maskControl, .maskAlternate]
+    precondition(seam.consume(.keyDown, jump) && hub_active() == 0)
+    func edge(_ delta: Int64) -> Bool {
+      let e = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                      mouseCursorPosition: CGPoint(x: 0, y: 500), mouseButton: .left)!
+      e.flags = []
+      e.setIntegerValueField(.mouseEventDeltaX, value: delta)
+      return seam.consume(.mouseMoved, e)
+    }
+    precondition(edge(8) && hub_active() == -1)
+    precondition(edge(-8) && hub_active() == 0)
+    seam.stop()
+    precondition(!edge(-8) && hub_active() == -1)
+    precondition(hub_center(0, 3) == 1)
     let lease = InputLease(0)
     precondition(lease.check(0.3, renew: true))
     precondition(!lease.check(0.8, renew: false))

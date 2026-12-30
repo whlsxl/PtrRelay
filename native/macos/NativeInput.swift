@@ -25,6 +25,7 @@ final class NativeInput {
   // The session tap suppresses delivery to apps, but WindowServer may
   // already have moved the pointer. Never globally detach or hide it.
   private var anchor: CGPoint?
+  private var physicalScreens: [CGRect] = []
   private let warp: (CGPoint) -> CGError
   init(warp: @escaping (CGPoint) -> CGError = CGWarpMouseCursorPosition) {
     self.warp = warp
@@ -53,6 +54,13 @@ final class NativeInput {
     stop()
     fault = ""
     guard AXIsProcessTrusted() else { fault = "请授权辅助功能"; return false }
+    // Model stops capture on a display change. Do not enumerate AppKit
+    // screens inside the event tap for every motion against an edge.
+    physicalScreens = NSScreen.screens.compactMap { screen in
+      guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { return nil }
+      return CGDisplayBounds(id.uint32Value)
+    }
     let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged,
       .otherMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
       .leftMouseUp, .rightMouseUp, .otherMouseUp, .scrollWheel, .keyDown, .keyUp,
@@ -175,6 +183,11 @@ final class NativeInput {
     let landing = CGPoint(x: min(bounds.maxX, max(bounds.minX, CGFloat(px))),
                           y: min(bounds.maxY, max(bounds.minY, CGFloat(py))))
     if warp(landing) != .success { trip("无法恢复本机指针") }
+    else {
+      // The six-point inset already separates this return from the seam.
+      // Allow a deliberate reversal without requiring a 12-point detour.
+      armed = true
+    }
     return true
   }
 
@@ -186,24 +199,20 @@ final class NativeInput {
       let b = CGDisplayBounds(CGMainDisplayID())
       if b.insetBy(dx: 12, dy: 12).contains(p) { armed = true; return false }
       guard armed, !locked, b.contains(p), e.type == .mouseMoved,
-            e.flags.intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty,
-            !CGEventSource.buttonState(.combinedSessionState, button: .left),
-            !CGEventSource.buttonState(.combinedSessionState, button: .right) else { return false }
+            e.flags.intersection([.maskCommand,.maskControl,.maskAlternate,.maskShift]).isEmpty else { return false }
       let side: Int32
       if p.x < 1 && dx < 0 { side = 0 }
       else if p.x >= b.maxX - 1 && dx > 0 { side = 1 }
       else if p.y < 1 && dy < 0 { side = 2 }
       else if p.y >= b.maxY - 1 && dy > 0 { side = 3 }
       else { return false }
+      guard !CGEventSource.buttonState(.combinedSessionState, button: .left),
+            !CGEventSource.buttonState(.combinedSessionState, button: .right) else { return false }
       // A physical monitor across this edge has priority.
       var probe = p
       if side < 2 { probe.x += side == 0 ? -2 : 2 }
       else { probe.y += side == 2 ? -2 : 2 }
-      if NSScreen.screens.contains(where: { screen in
-        guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        else { return false }
-        return CGDisplayBounds(id.uint32Value).contains(probe)
-      }) { return false }
+      if physicalScreens.contains(where: { $0.contains(probe) }) { return false }
       return cross(side, Int32(side < 2 ? p.y : p.x))
     }
     // Pin only while processing a remote motion. No periodic warp, so

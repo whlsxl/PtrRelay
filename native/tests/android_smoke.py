@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import re
 import socket
+import statistics
 import struct
 import subprocess
 import time
@@ -19,6 +20,8 @@ def main():
     parser.add_argument("--lease", action="store_true", help="Stop heartbeats and verify autonomous release")
     parser.add_argument("--motion", action="store_true",
                         help="Test motion bursts and reversal on the foreground PtrRelay Pad screen")
+    parser.add_argument("--edge", action="store_true",
+                        help="Measure landing replies on the foreground PtrRelay Pad screen")
     args = parser.parse_args()
     adb = [args.adb, "-P", str(args.server_port)]
     target = adb + ["-s", args.serial]
@@ -86,11 +89,32 @@ def main():
             raise SystemExit("UHID registration not observed")
         send(2, b"\x01" + bytes(8))
         send(2, b"\x02" + bytes(4))
-        if args.motion or args.lease:
+        if args.motion or args.lease or args.edge:
             assert reader.readline(128) == b"pong\n"
-        if args.motion:
+        if args.motion or args.edge:
             if "io.github.whlsxl.ptrrelay/" not in device("shell", "dumpsys window | grep mCurrentFocus= | tail -1"):
                 raise SystemExit("Bring the PtrRelay test screen to the foreground")
+        if args.edge:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # Exercise both a stationary landing and input queued during alignment.
+            # Measure the acknowledgement, not rendering time or cursor accuracy.
+            for moving in (False, True):
+                samples = []
+                exact = 0
+                for offset in (316, 516, 516, 510, 123, 788, 641, 641, 456, 465) * 2:
+                    start = time.monotonic()
+                    send(8, struct.pack(">HHHH", 1291, offset, 1292, 914))
+                    if moving:
+                        time.sleep(.004)
+                        send(2, bytes([2, 0, 248, 0, 0]))
+                    response = reader.readline(128).strip()
+                    samples.append(1000 * (time.monotonic() - start))
+                    assert response in (b"cursor:ok", b"cursor:relative")
+                    exact += response == b"cursor:ok"
+                    time.sleep(.055)
+                print(f"Landing moving={moving} aligned={exact}/{len(samples)} "
+                      f"median={statistics.median(samples):.2f}ms p95={sorted(samples)[18]:.2f}ms")
+        if args.motion:
             listing = device("shell", "cat", "/proc/bus/input/devices")
             nodes = re.findall(r'Name="PtrRelay Mouse"[^"]*?Handlers=[^\n]*?(event\d+)', listing)
             if len(nodes) != 1:
