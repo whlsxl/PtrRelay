@@ -81,6 +81,16 @@ private var reports: [[UInt8]] = []
     let chord: CGEventFlags = [.maskControl, .maskAlternate]
     precondition(!key(0))
     precondition(key(18, chord))
+    let caps = CGEvent(keyboardEventSource: nil, virtualKey: 57, keyDown: true)!
+    caps.flags = .maskAlphaShift
+    let count = reports.count
+    precondition(input.consume(.flagsChanged, caps) && input.consume(.flagsChanged, caps))
+    precondition(reports.count == count + 2 && reports[count][3] == 57)
+    precondition(reports.last == [1,0,0,0,0,0,0,0,0])
+    caps.flags = []
+    precondition(input.consume(.flagsChanged, caps) && reports.count == count + 4)
+    precondition(key(40, chord) && reports.suffix(2).first?[3] == 57)
+    precondition(reports.last == [1,0,0,0,0,0,0,0,0])
     precondition(key(48) && reports.last?[3] == 43)
     precondition(key(0) && reports.last?[3] == 4 && reports.last?[4] == 43)
     precondition(motion() && reports.last?[2] == 4)

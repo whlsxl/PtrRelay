@@ -1035,6 +1035,24 @@ void hub_button(int button, int down) {
   if (hub_active() >= 0 && button >= 1 && button <= 3)
     focused->deliver(Bytes(down ? "DMDN" : "DMUP") + bytes({button}));
 }
+void hub_caps(int recovery) {
+  if (hub_active() < 0 || focused->input.buttons) return;
+  auto &d = *focused;
+  d.flushMove();
+  d.flushText();
+  if (recovery) {
+    d.input.held.clear();
+    if (direct() && d.phone) {
+      d.input.keyboard(0);
+      d.phone->send(command(11, Bytes{}));
+      return;
+    }
+  }
+  if (!d.input.held.empty()) return;
+  // One HID usage, one release. Do not infer the destination's lock state.
+  d.report(bytes({1, 0, 0, 57, 0, 0, 0, 0, 0}));
+  d.input.keyboard(0);
+}
 void hub_scroll(int ticks) {
   if (hub_active() >= 0) focused->deliver("DMWM" + word(0) + word(ticks));
 }

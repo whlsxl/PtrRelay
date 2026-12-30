@@ -404,7 +404,7 @@ struct Dashboard: View {
               Text(model.log.components(separatedBy: "\n").first ?? "").foregroundStyle(.secondary)
               if host.isEmpty {
                 Arrangement(canvasHeight: max(300, panel.size.height - 310), model: model)
-                Text("⌃⌥ Esc 紧急停止 · ⌃⌥ Home 返回本机 · ⌃⌥ 1–4 切换设备").font(.callout)
+                Text("⌃⌥ Esc 紧急停止 · ⌃⌥ Home 返回本机 · ⌃⌥ 1–4 切换设备 · ⌃⌥ K 切换远端大写锁定").font(.callout)
               }
               if model.devices.isEmpty { Text("启动服务后连接 Android，或前往连接设置配对蓝牙键鼠。") }
               ForEach(model.devices) { device in
@@ -456,6 +456,13 @@ struct Dashboard: View {
           Toggle("蓝牙键鼠", isOn: Binding(get: { radio.active }, set: { radio.enable($0) }))
             .toggleStyle(.switch)
           Text(radio.status).font(.callout)
+          if let code = radio.fingerprint {
+            Text("Pad 验证指纹  " + code).monospaced()
+            Button("与 Pad 一致，允许此设备") { radio.confirmPad(code) }.buttonStyle(.borderedProminent)
+          }
+          if let caps = radio.capsLED {
+            Text(caps ? "远端大写锁定已开启" : "远端大写锁定已关闭").font(.caption)
+          }
           if radio.available {
             HStack {
               if radio.pending {
@@ -469,6 +476,9 @@ struct Dashboard: View {
                   let devices = radio.paired
                   if devices.isEmpty { Text("尚未发现已配对的手机或平板") }
                   ForEach(devices, id: \.addressString) { device in
+                    if mode == "Bluetooth" {
+                      Button("用 Pad 验证 · " + (device.name ?? "平板") + (device.isConnected() ? "（将重连该设备）" : "")) { radio.verifyPad(device) }
+                    }
                     Button(device.name ?? "蓝牙设备") { radio.connect(device) }
                     if device.isConnected() {
                       Button("重连 " + (device.name ?? "蓝牙设备") + "（会中断该设备的其他蓝牙连接）") {
@@ -484,6 +494,8 @@ struct Dashboard: View {
             .font(.caption).foregroundStyle(.secondary)
           if mode == "Auto" {
             Text("USB 优先，断开后转 Wi-Fi。可选已配对平板作为蓝牙备用，必须能验证加密。切换后请重新移入。").font(.caption)
+          } else if mode == "Bluetooth" {
+            Text("Android 17 可在 PtrRelay 点「连接已配对 Mac」。在已配对设备菜单选「用 Pad 验证」，核对指纹后允许连接。只用蓝牙，无需 ADB。").font(.caption)
           } else if mode == "BluetoothADB" {
             Text("仅用已授权的 ADB 定期验证 Android 蓝牙加密状态。请只连接一台平板，验证失败将断开。").font(.caption)
           } else if radio.active && mode != "Bluetooth" {

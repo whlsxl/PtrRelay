@@ -5,6 +5,27 @@ import IOBluetooth
 
 final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBluetoothL2CAPChannelDelegate {
   static let shared = Radio()
+  private let proof = PadProof()
+  private var viaPad = false
+  @Published private(set) var fingerprint: String?
+  @Published private(set) var capsLED: Bool?
+  func verifyPad(_ peer: IOBluetoothDevice) {
+    guard available, remote == nil, pref("mode") == "Bluetooth" else { return }
+    proof.request(peer)
+  }
+  func confirmPad(_ code: String) {
+    guard pref("mode") == "Bluetooth", code == fingerprint, code == proof.code,
+          let peer = paired.first(where: { $0.addressString == proof.address }),
+          remote == nil || remote?.addressString == proof.address else {
+      status = "验证设备不匹配，请重新选择平板"
+      return
+    }
+    proof.confirm(code)
+    guard proof.valid(peer.addressString) else { return }
+    fingerprint = nil
+    viaPad = true
+    if remote == nil { connect(peer) } else { approve() }
+  }
   private var manager: CBPeripheralManager?
   private var record: IOBluetoothSDPServiceRecord?
   private var listeners = [IOBluetoothUserNotification]()
@@ -18,6 +39,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   private var approved = false
   private var registered = false
   private var opening = false
+  private var lastKeyboard: TimeInterval = 0
   private var nextMotion: TimeInterval = 0
   private var scheduled = false
   private var writeID = 0
@@ -112,6 +134,10 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   }
 
   func disconnect(_ reason: String = "已断开，等待蓝牙连接") {
+    viaPad = false
+    proof.clear()
+    fingerprint = nil
+    capsLED = nil
     session = UUID()
     nextMotion = 0
     scheduled = false
@@ -211,6 +237,11 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   private var secure: Bool {
     guard let remote else { return false }
     guard remote.isPaired(), remote.isConnected() else { return false }
+    if pref("mode") == "Bluetooth" {
+      if viaPad { return proof.valid(remote.addressString) }
+      if proof.valid(remote.addressString) { viaPad = true; return true }
+      return proof.address == nil && remote.getEncryptionMode() != 0
+    }
     let automatic = pref("mode") == "Auto"
     let route = AutoRoutes.shared.match(remote.addressString ?? "")
     if automatic && remote.getEncryptionMode() != 0 { return true }
@@ -244,7 +275,20 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     return verifiedUntil > clock
   }
   func update() {
+    if available && pref("mode") == "Bluetooth" {
+      proof.tick()
+      if remote == nil && !proof.message.isEmpty && status != proof.message { status = proof.message }
+      let code = proof.confirmed ? nil : proof.code
+      if fingerprint != code { fingerprint = code }
+    } else if proof.address != nil {
+      proof.clear()
+      if fingerprint != nil { fingerprint = nil }
+    }
     guard remote != nil else { return }
+    if viaPad && !proof.valid(remote?.addressString) {
+      disconnect("Pad 验证已中断，已停止发送")
+      return
+    }
     if writes.values.contains(where: { clock - $0.time > 1 }) {
       disconnect("蓝牙写入超时，已断开")
       return
@@ -259,7 +303,10 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       return
     }
     guard secure else {
-      if registered || clock - started > 30 { disconnect("无法确认蓝牙加密，Android 可选 ADB 验证") }
+      if registered || clock - started > 60 { disconnect("蓝牙验证已失效，已停止发送") }
+      else if pref("mode") == "Bluetooth" && status != "请在 Pad 连接此 Mac 并核对指纹" {
+        status = "请在 Pad 连接此 Mac 并核对指纹"
+      }
       return
     }
     if hub_running() == 0 {
@@ -303,6 +350,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     pump()
   }
   private func pump() {
+    if viaPad && !proof.valid(remote?.addressString) { return }
     // Keep a bounded window so mouse motion cannot delay key-up by one
     // controller acknowledgement per queued report.
     while let interrupt, writes.count < 5, let first = queue.pending.first {
@@ -310,6 +358,8 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       // both back-to-back can lose the initial Shift transition on Android.
       let motion = first.index == 1 && first.bytes[0] == hid.inputs[1][0] &&
         first.bytes[3] == 0 && (first.bytes[1] != 0 || first.bytes[2] != 0)
+      let caps = first.index == 0 && first.bytes.dropFirst(2).contains(57)
+      if caps { nextMotion = max(nextMotion, lastKeyboard + 0.06) }
       if clock < nextMotion && ((motion && queue.pending.count == 1) || first.index == 0) {
         if !scheduled {
           scheduled = true
@@ -323,6 +373,12 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
         return
       }
       if motion { nextMotion = clock + 0.035 }
+      // A Caps Lock tap contains two immediately adjacent keyboard reports.
+      // Give the receiver a distinct down interval before sending neutral.
+      if first.index == 0 { lastKeyboard = clock }
+      if caps {
+        nextMotion = clock + 0.075
+      }
       guard let next = queue.take() else { return }
       let packet = (Data([0xa1, UInt8(next.index + 1)]) + next.bytes) as NSData
       hid.inputs[next.index] = next.bytes
@@ -352,6 +408,9 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     if channel === interrupt && data.first != 0xa2 { return }
     if let response = hid.receive(data), channel === control {
       if !write(Data(response) as NSData, to: channel) { disconnect("蓝牙协商失败"); return }
+    }
+    if (data.first == 0xa2 || data.first == 0x52) && data.count == 3 && data[1] == 1 {
+      capsLED = hid.leds & 2 != 0
     }
     if hid.unplugged || hid.suspended { disconnect("远端已挂起或移除键鼠") }
   }

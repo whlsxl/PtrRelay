@@ -470,6 +470,18 @@ public final class PtrRelay {
                         replies.println("pong");
                         continue;
                     }
+                    // Explicit recovery only. Android can keep its global lock
+                    // bit even after a UHID keyboard has been disconnected.
+                    if (op == 11 && body.length == 0 && nativeSession) {
+                        if (hid != null && android.os.Build.VERSION.SDK_INT >= 33 && clips.unlocked()) {
+                            Process toggle = new ProcessBuilder("/system/bin/input", "keycombination", "117", "57").start();
+                            if (!toggle.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                                toggle.destroyForcibly();
+                                return;
+                            }
+                        }
+                        continue;
+                    }
                     if (op == 10) {
                         cursor.edge(hid, body, input);
                         continue;

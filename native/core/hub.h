@@ -14,6 +14,7 @@ int hub_cross(int side, int offset, int *x, int *y);
 void hub_motion(int x, int y);
 void hub_button(int button, int down);
 void hub_scroll(int ticks);
+void hub_caps(int recovery);
 void hub_key(int key, int mods, int physical, int action);
 void hub_shutdown(void);
 int hub_running(void);

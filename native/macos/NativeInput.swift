@@ -37,6 +37,8 @@ final class NativeInput {
   private var buttons = 0
   private var armed = false
   private var locked = false
+  private var lastCaps: Bool?
+  private var repairingCaps = false
   private var lastEsc: TimeInterval = -10
   private var lastInput: TimeInterval = 0
   private var nextCheck: TimeInterval = 0
@@ -106,6 +108,8 @@ final class NativeInput {
     locked = false
     armed = false
     lastEsc = -10
+    lastCaps = nil
+    repairingCaps = false
     hub_release()
   }
   // Always disable capture before any operation that could block on a device.
@@ -299,6 +303,19 @@ final class NativeInput {
       trip("输入目标不可用")
       return false
     }
+    if row >= 0 && code == 40 && (down || type == .keyUp) {
+      if down && chord && !repeating && buttons == 0 &&
+          e.flags.intersection([.maskCommand, .maskShift]).isEmpty {
+        repairingCaps = true
+        hub_caps(1)
+        lastInput = t
+        return true
+      }
+      if repairingCaps {
+        if !down { repairingCaps = false }
+        return true
+      }
+    }
     if down && !repeating {
       if row >= 0 && code == 53 && t - lastEsc < 0.45 {
         trip("双击 Esc 停止")
@@ -341,6 +358,14 @@ final class NativeInput {
       let wheel = e.getIntegerValueField(.scrollWheelEventDeltaAxis1)
       if wheel != 0 { hub_scroll(wheel > 0 ? -1 : 1) }
     case .keyDown, .keyUp, .flagsChanged:
+      if code == 57 {
+        let on = e.flags.contains(.maskAlphaShift)
+        if type == .flagsChanged && lastCaps != on {
+          lastCaps = on
+          hub_caps(0)
+        }
+        return true
+      }
       var mods: Int32 = 0
       if e.flags.contains(.maskShift) { mods |= 1 }
       if e.flags.contains(.maskControl) { mods |= 2 }

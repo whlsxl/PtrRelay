@@ -15,6 +15,71 @@ import java.nio.charset.StandardCharsets;
 
 public final class RelayActivity extends Activity implements InputManager.InputDeviceListener {
     private InputManager devices;
+    private TextView bluetooth;
+    private final Runnable showProof = new Runnable() {
+        public void run() {
+            String text = BluetoothProof.status;
+            if (!text.contentEquals(bluetooth.getText())) bluetooth.setText(text);
+            bluetooth.setKeepScreenOn(android.os.SystemClock.elapsedRealtime() < BluetoothProof.keepUntil);
+            if (foreground) bluetooth.postDelayed(this, 500);
+        }
+    };
+
+    private void startProof(android.bluetooth.BluetoothDevice peer) {
+        try {
+            startForegroundService(new Intent(this, BluetoothProof.class).putExtra("peer", peer));
+            getPreferences(0).edit().putString("lastMac", peer.getAddress()).apply();
+        } catch (RuntimeException denied) {
+            BluetoothProof.status = "无法启动验证，请检查附近设备权限";
+        }
+    }
+
+    private void retryMac() {
+        String previous = getPreferences(0).getString("lastMac", null);
+        try {
+            if (previous != null && checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == 0) {
+                for (android.bluetooth.BluetoothDevice peer :
+                        getSystemService(android.bluetooth.BluetoothManager.class).getAdapter().getBondedDevices()) {
+                    if (previous.equals(peer.getAddress())) { startProof(peer); return; }
+                }
+            }
+        } catch (RuntimeException ignored) { }
+        selectMac();
+    }
+
+    private void selectMac() {
+        if (android.os.Build.VERSION.SDK_INT < 37) return;
+        if (checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != 0) {
+            requestPermissions(new String[]{android.Manifest.permission.BLUETOOTH_CONNECT}, 40);
+            return;
+        }
+        try {
+            android.bluetooth.BluetoothAdapter adapter =
+                    getSystemService(android.bluetooth.BluetoothManager.class).getAdapter();
+            if (adapter == null || !adapter.isEnabled()) {
+                settings(Settings.ACTION_BLUETOOTH_SETTINGS);
+                return;
+            }
+            java.util.ArrayList<android.bluetooth.BluetoothDevice> peers = new java.util.ArrayList<>();
+            java.util.ArrayList<String> names = new java.util.ArrayList<>();
+            for (android.bluetooth.BluetoothDevice d : adapter.getBondedDevices()) {
+                if (d.getType() == android.bluetooth.BluetoothDevice.DEVICE_TYPE_LE) continue;
+                peers.add(d);
+                String addr = d.getAddress();
+                names.add((d.getName() == null ? "已配对设备" : d.getName()) + " · " + addr.substring(12));
+            }
+            if (peers.isEmpty()) { settings(Settings.ACTION_BLUETOOTH_SETTINGS); return; }
+            new android.app.AlertDialog.Builder(this).setTitle("选择运行 PtrRelay 的 Mac")
+                    .setItems(names.toArray(new String[0]), (dialog, i) -> startProof(peers.get(i)))
+                    .setNegativeButton("取消", null).show();
+        } catch (RuntimeException denied) { BluetoothProof.status = "无法读取配对设备"; }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(code, permissions, grants);
+        if (code == 40 && grants.length > 0 && grants[0] == 0) selectMac();
+    }
+
     private TextView connection, detail, device;
     private WifiManager.WifiLock wifi;
     private boolean foreground, connected;
@@ -71,7 +136,7 @@ public final class RelayActivity extends Activity implements InputManager.InputD
         connected = mouse;
         updateWifi();
         connection.setText(keyboard && mouse ? "●  键鼠已接入" :
-                keyboard || mouse ? "●  仅部分输入设备可用" : "○  等待桌面端连接");
+                keyboard || mouse ? "●  仅部分输入设备可用" : "○  USB / 无线调试未连接");
         connection.setTextColor(Color.parseColor(keyboard && mouse ? "#167455" : "#785512"));
         DisplayMetrics m = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(m);
@@ -83,11 +148,13 @@ public final class RelayActivity extends Activity implements InputManager.InputD
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        if (bluetooth != null) showProof.run();
         devices.registerInputDeviceListener(this, null);
         refresh();
     }
     @Override protected void onPause() {
         foreground = false;
+        if (bluetooth != null) bluetooth.removeCallbacks(showProof);
         updateWifi();
         devices.unregisterInputDeviceListener(this);
         super.onPause();
@@ -128,6 +195,17 @@ public final class RelayActivity extends Activity implements InputManager.InputD
         device = label("", 28);
         connection = label("", 19);
         detail = label("", 15);
+        if (android.os.Build.VERSION.SDK_INT >= 37) {
+            label("纯蓝牙键鼠", 21);
+            label("Mac 选择「仅蓝牙」，开启蓝牙键鼠。系统配对后在此选择 Mac，再在 Mac 选「用 Pad 验证」，核对指纹。锁屏后需要重新连接。", 15);
+            bluetooth = label("", 16);
+            LinearLayout bt = row();
+            action(bt, "连接已配对 Mac", this::selectMac);
+            action(bt, "重连上次 Mac", this::retryMac);
+            action(bt, "停止验证", () -> stopService(new Intent(this, BluetoothProof.class)));
+            action(bt, "蓝牙设置", () -> settings(Settings.ACTION_BLUETOOTH_SETTINGS));
+        }
+        label("USB 与无线调试", 20);
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             WifiManager manager = getApplicationContext().getSystemService(WifiManager.class);
             if (manager != null) {
