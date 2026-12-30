@@ -44,3 +44,7 @@ python3 native/tests/android_smoke.py --adb "$ADB" --server-port "$PORT" --seria
 基于 e30c463。在 Android 17 平板的前台工具中，点击复制可回传，虚拟键盘收到组合键时部分编辑动作未形成可回传的选区文本。Android 自带编辑动作可稳定复现成功。仅对已显式开启同步的原生 UHID 会话，Android 13 及以上把单一 Ctrl 或 Command 加 A、C 转为系统全选或复制，其他组合保持原有映射。短暂无法读取同一代剪贴板时允许后续轮询重试。Mac 列表和详情均从会话读取开关状态。断线不恢复授权。
 
 通过直接调用 NativeInput.consume、应用内按钮及真实 Android 桥接验证。三种方式分别使用不同的合成文本，英文、中文与表情均在 Mac 独立 NSPasteboard 各到达一次。未读取用户 Mac 通用剪贴板。native/tests/clipboard.swift 和 native/tests/loopback.py 回归通过。新签名安装包首次启动时未获辅助功能授权，重新授权后全局键鼠复测见 F06、F09。用户通用剪贴板有内容，未覆盖，未验证通用剪贴板的最终粘贴。
+
+### F04、F14、F15 Android 蓝牙验证及局域网回显研究
+
+基于 d73923f。核对 Android SDK 与公开接口，完成无线 ADB 和局域网 TLS 隔离对照。详见[实验方法、结果与候选方案](../../docs/research/android-links.md)。已清理临时证书、平板测试程序和端口映射。未变更正式客户端。后续需在用户授权的普通 APK 中验证配对资料和端到端信任、后台约束与断开归还。
