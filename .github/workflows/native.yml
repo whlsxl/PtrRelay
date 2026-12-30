@@ -30,7 +30,7 @@ jobs:
           swiftc -module-cache-path build/native/cache native/macos/HIDControl.swift native/macos/AndroidLink.swift native/macos/ScreenFit.swift native/macos/ReportQueue.swift native/tests/mac_input.swift -o build/native/input-test
           build/native/input-test
           test ! -e build/native/PtrRelay.app/Contents/Resources/synergy-server
-          swiftc -swift-version 5 -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/NativeInput.swift native/tests/capture.swift build/native/hub.o $(pkg-config --libs libuv libusb-1.0) -lc++ -o build/native/capture-test
+          swiftc -swift-version 5 -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/NativeInput.swift native/macos/AutoRoutes.swift native/tests/capture.swift build/native/hub.o $(pkg-config --libs libuv libusb-1.0) -lc++ -o build/native/capture-test
           build/native/capture-test
       - if: runner.os == 'Windows'
         run: |

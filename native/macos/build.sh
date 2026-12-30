@@ -33,6 +33,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 clang++ -std=c++17 -Wall -O2 -c native/core/hub.cpp $(pkg-config --cflags libusb-1.0 libuv) -o build/native/hub.o
-swiftc -swift-version 5 -parse-as-library -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/Hub.swift native/macos/Radio.swift native/macos/AndroidLink.swift native/macos/HIDControl.swift native/macos/HIDService.swift native/macos/NativeInput.swift native/macos/ScreenFit.swift native/macos/ReportQueue.swift native/macos/ClipboardRelay.swift build/native/hub.o "$(pkg-config --variable=libdir libuv)/libuv.a" "$(pkg-config --variable=libdir libusb-1.0)/libusb-1.0.a" -lc++ -framework IOKit -framework Security -framework CoreFoundation -framework SystemConfiguration -o "$app/Contents/MacOS/PtrRelay"
+swiftc -swift-version 5 -parse-as-library -module-cache-path build/native/cache -import-objc-header native/core/hub.h native/macos/Hub.swift native/macos/AutoRoutes.swift native/macos/Radio.swift native/macos/AndroidLink.swift native/macos/HIDControl.swift native/macos/HIDService.swift native/macos/NativeInput.swift native/macos/ScreenFit.swift native/macos/ReportQueue.swift native/macos/ClipboardRelay.swift build/native/hub.o "$(pkg-config --variable=libdir libuv)/libuv.a" "$(pkg-config --variable=libdir libusb-1.0)/libusb-1.0.a" -lc++ -framework IOKit -framework Security -framework CoreFoundation -framework SystemConfiguration -o "$app/Contents/MacOS/PtrRelay"
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"

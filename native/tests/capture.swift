@@ -10,6 +10,8 @@ private var reports: [[UInt8]] = []
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
+    // The Auto regression below must never launch a real adb binary.
+    setenv("PTRRELAY_ADB", "/usr/bin/false", 1)
     hub_init(root.path, root.path)
     defer { hub_shutdown() }
     hub_display(1600, 1000)
@@ -85,6 +87,31 @@ private var reports: [[UInt8]] = []
     precondition(key(18, chord))
     hub_ble("mock", 0, nil)
     precondition(!key(0) && hub_active() == -1 && !input.fault.isEmpty)
+    hub_start(0)
+    hub_set("mode", "Auto")
+    hub_set("uhid", "0")
+    hub_start(1)
+    let routes = AutoRoutes.shared
+    let addr = "02:00:00:00:00:01"
+    func link(_ id: String, _ wired: Bool) -> AutoRoutes.Link {
+      AutoRoutes.Link(serial: id, wired: wired, identity: "demo", address: addr, transport: id)
+    }
+    let cable = link("demo", true), network = link("demo._adb-tls-connect._tcp", false)
+    let ip = link("local:1", false)
+    routes.apply([network.serial: network, cable.serial: cable, ip.serial: ip])
+    precondition(hub_count() == 1 && routes.match(addr)?.wired == true)
+    routes.apply([network.serial: network, ip.serial: ip])
+    precondition(hub_count() == 1 && routes.match(addr)?.serial == network.serial)
+    precondition(hub_backup("demo", "paired") == 1)
+    hub_ble("paired", 1) { _, _, _ in }
+    for _ in 0..<20 { hub_tick(); usleep(5000) }
+    precondition(hub_count() == 1 && hub_ready(0) == 1 && hub_center(0,2) == 1)
+    precondition(hub_focus(0, 30, 40) == 1)
+    routes.apply([cable.serial: cable])
+    precondition(hub_count() == 1 && routes.match(addr)?.wired == true)
+    hub_ble("paired", 0, nil)
+    precondition(hub_active() == -1)
+    routes.reset()
     print("PASS: native routing, key releases, emergency stop, home, lease, detach")
   }
 }

@@ -13,7 +13,7 @@ private func readPasteboard() -> UnsafePointer<CChar>? {
 func pref(_ key: String) -> String { String(cString: hub_get(key)) }
 struct Device: Identifiable, Equatable {
   let id: String, name: String, row: Int32, edge: Int32, state: String, enabled: Bool, ready: Bool, online: Bool
-  let syncing: Bool
+  let syncing: Bool, uhid: Bool
   let side: Int32, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat
   init(_ i: Int32) {
     side = hub_side(i)
@@ -26,6 +26,7 @@ struct Device: Identifiable, Equatable {
     name = String(cString: hub_name(i))
     row = i
     edge = hub_edge(i)
+    uhid = hub_uhid(i) == 1
     syncing = hub_sync_row() == i
     state = String(cString: hub_status(i))
       + (hub_aligned(i) == 1 ? " · 入屏已校准" : "")
@@ -57,6 +58,7 @@ final class Model: ObservableObject {
     hub_display(Int32(frame.width), Int32(frame.height))
   }
   @Published var live = false
+  @Published var routeStatus = ""
   @Published var engineStatus = ""
   private let input = NativeInput()
   private var indicator: NSStatusItem?
@@ -80,6 +82,7 @@ final class Model: ObservableObject {
     if ["Bluetooth", "BluetoothADB"].contains(pref("mode")) && hub_running() != 0 { Radio.shared.enable(true) }
   }
   func stop(_ reason: String = "") {
+    AutoRoutes.shared.reset()
     input.stop(reason)
     showRemote(false)
     hub_start(0)
@@ -95,6 +98,11 @@ final class Model: ObservableObject {
     let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("PtrRelay")
     hub_init(Bundle.main.resourcePath!, dir.path)
+    if pref("mode") == "UHID" && pref("autoMigrated") != "1" && pref("host").isEmpty &&
+        ProcessInfo.processInfo.environment["PTRRELAY_SERIAL"] == nil {
+      hub_set("mode", "Auto")
+      hub_set("autoMigrated", "1")
+    }
     updateScreen()
     NotificationCenter.default.addObserver(
       forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -106,7 +114,8 @@ final class Model: ObservableObject {
         if self?.input.active == true { self?.stop("系统休眠或切换用户，已停止接管") }
       }
     }
-    if CommandLine.arguments.contains("--start") || pref("autostart") == "1" {
+    if !CommandLine.arguments.contains("--stopped") &&
+        (CommandLine.arguments.contains("--start") || pref("autostart") == "1") {
       DispatchQueue.main.async { [weak self] in self?.start() }
     }
     hub_clipboard(readPasteboard)
@@ -155,6 +164,8 @@ final class Model: ObservableObject {
     }
     let current = String(cString: hub_log())
     if log != current { log = current }
+    AutoRoutes.shared.tick()
+    if routeStatus != AutoRoutes.shared.message { routeStatus = AutoRoutes.shared.message }
     Radio.shared.update()
   }
 }
@@ -193,7 +204,7 @@ struct Detail: View {
       }
       Text("量取屏幕长边，不含边框。0 使用逻辑尺寸，主屏参数全局生效。")
         .font(.caption).foregroundStyle(.secondary)
-      if device.id.hasPrefix("ADB ") {
+      if device.uhid {
         Toggle("双向同步纯文本剪贴板", isOn: model.syncBinding(device))
           .disabled(!model.devices.contains { $0.id == device.id && $0.ready && $0.row == device.row })
         Text("仅同步开启后新复制的文本。断线后需重新开启。Android 13 及以上支持 ⌘A 和 ⌘C。")
@@ -365,8 +376,8 @@ struct Dashboard: View {
                   model.stop()
                 } else if !AXIsProcessTrusted() && pref("host").isEmpty {
                   _ = AXIsProcessTrustedWithOptions(
-                    ["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-                  status = "请在系统设置的辅助功能中授权，再启动服务。"
+                    [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+                  status = "请在系统设置中允许控制设备。若列表缺少 PtrRelay，点击「在访达中显示」添加当前应用。"
                 } else {
                   status = ""
                   model.start()
@@ -374,6 +385,7 @@ struct Dashboard: View {
               }.buttonStyle(.borderedProminent)
             }
             if !status.isEmpty { Text(status) }
+            if !model.routeStatus.isEmpty { Text(model.routeStatus) }
             if !model.engineStatus.isEmpty {
               Text(model.engineStatus).font(.headline).foregroundColor(model.live ? .teal : .orange)
             }
@@ -413,7 +425,7 @@ struct Dashboard: View {
                       }
                     }.frame(width: 102).disabled(!device.online || !device.enabled)
                   }
-                  if device.id.hasPrefix("ADB ") {
+                  if device.uhid {
                     Toggle("双向剪贴板", isOn: model.syncBinding(device))
                       .toggleStyle(.switch).disabled(!device.ready)
                       .help("仅同步开启后复制的纯文本，断线后自动关闭。不要复制密码。")
@@ -470,15 +482,29 @@ struct Dashboard: View {
           }
           Text("在平板或手机的蓝牙设置中选择这台 Mac，核对配对码。iPhone 指针需开启辅助触控。蓝牙仅传键鼠。")
             .font(.caption).foregroundStyle(.secondary)
-          if mode == "BluetoothADB" {
+          if mode == "Auto" {
+            Text("USB 优先，断开后转 Wi-Fi。可选已配对平板作为蓝牙备用，必须能验证加密。切换后请重新移入。").font(.caption)
+          } else if mode == "BluetoothADB" {
             Text("仅用已授权的 ADB 定期验证 Android 蓝牙加密状态。请只连接一台平板，验证失败将断开。").font(.caption)
           } else if radio.active && mode != "Bluetooth" {
             Text("同一台设备请暂停 ADB 键鼠，或停止服务后选择仅蓝牙并保存。").font(.caption)
           }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
       }
+      HStack {
+        Text(AXIsProcessTrusted() ? "Mac 已允许控制设备" : "Mac 尚未允许控制设备")
+        Button("请求控制权限") {
+          _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        }
+        Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }
+      }
+      if !AXIsProcessTrusted() {
+        Text("打开系统设置 → 隐私与安全性 → Device Control and Data Access。若未列出 PtrRelay，可从访达添加当前应用。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       Picker("连接方式", selection: $mode) {
-        Text("UHID · ADB").tag("UHID")
+        Text("自动 · UHID").tag("Auto")
+        Text("独立 ADB").tag("UHID")
         Text("AOA · USB").tag("AOA")
         Text("仅蓝牙").tag("Bluetooth")
         Text("蓝牙 + ADB 验证").tag("BluetoothADB")

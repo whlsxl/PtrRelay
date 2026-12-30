@@ -211,7 +211,11 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
   private var secure: Bool {
     guard let remote else { return false }
     guard remote.isPaired(), remote.isConnected() else { return false }
-    if pref("mode") != "BluetoothADB" { return remote.getEncryptionMode() != 0 }
+    let automatic = pref("mode") == "Auto"
+    let route = AutoRoutes.shared.match(remote.addressString ?? "")
+    if automatic && remote.getEncryptionMode() != 0 { return true }
+    if !automatic && pref("mode") != "BluetoothADB" { return remote.getEncryptionMode() != 0 }
+    if automatic && route == nil { return false }
     guard approved else { return false }
     if checking || clock + 4 < verifiedUntil { return verifiedUntil > clock }
     guard let pad = remote.addressString,
@@ -221,11 +225,15 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
     checking = true
     if !registered { status = "正在通过 ADB 验证蓝牙加密…" }
     DispatchQueue.global().async {
-      let valid = AndroidLink.check(adb: adb, pad: pad, mac: mac, name: localName)
+      let valid = AndroidLink.check(adb: adb, route: automatic ? route?.serial : nil, pad: pad, mac: mac, name: localName)
       DispatchQueue.main.async {
         guard token == self.session else { return }
         self.checking = false
-        guard valid, pref("mode") == "BluetoothADB" else {
+        if automatic && AutoRoutes.shared.match(pad)?.serial != route?.serial {
+          self.update()
+          return
+        }
+        guard valid, pref("mode") == (automatic ? "Auto" : "BluetoothADB") else {
           self.disconnect("未能验证加密，请检查已授权的 ADB 设备和蓝牙连接")
           return
         }
@@ -259,6 +267,13 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
       return
     }
     if !registered {
+      if pref("mode") == "Auto" {
+        guard let route = AutoRoutes.shared.match(remote?.addressString ?? ""),
+              hub_backup(route.identity, key) == 1 else {
+          if clock - started > 30 { disconnect("未找到蓝牙对应的 Android，请先连接 ADB") }
+          return
+        }
+      }
       registered = true
       hub_ble(key, 1) { id, bytes, count in
         let radio = Radio.shared
@@ -272,7 +287,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, IOBl
         return
       }
       enqueue(.init(index: 0, bytes: ReportQueue.neutral(0)))
-      status = "蓝牙已连接 · " + name
+      status = (pref("mode") == "Auto" ? "蓝牙备用已就绪 · " : "蓝牙已连接 · ") + name
     }
   }
   private func write(_ data: NSData, to channel: IOBluetoothL2CAPChannel) -> Bool {

@@ -32,6 +32,7 @@ final class NativeInput {
 
   private var row: Int32 = -1
   private var x: Int32 = 0, y: Int32 = 0
+  private var fractionX = 0.0, fractionY = 0.0
   private var buttons = 0
   private var armed = false
   private var locked = false
@@ -123,6 +124,10 @@ final class NativeInput {
     let t = clock
     if !fault.isEmpty { return false }
     guard lease?.check(t, renew: true) == true else { trip("主循环超时"); return false }
+    if row >= 0 && hub_active() != row && pref("mode") == "Auto" {
+      home()
+      return true
+    }
     if row >= 0 && (hub_active() != row || t - lastInput > 30) {
       trip("设备断开或长时间无输入")
       return false
@@ -151,6 +156,7 @@ final class NativeInput {
       }
       anchor = point
     }
+    fractionX = 0; fractionY = 0
     row = target
     x = px
     y = py
@@ -207,7 +213,14 @@ final class NativeInput {
       return false
     }
     let w = hub_width(row), h = hub_height(row)
-    let nx = x + max(-4096, min(4096, dx)), ny = y + max(-4096, min(4096, dy))
+    // Apply UHID speed before clipping so the logical and physical
+    // cursors reach an edge together, even at fractional speeds.
+    let speed = hub_uhid(row) == 1 ? hub_speed(row) : 1
+    fractionX += Double(max(-4096, min(4096, dx))) * speed
+    fractionY += Double(max(-4096, min(4096, dy))) * speed
+    let nx = x + Int32(fractionX), ny = y + Int32(fractionY)
+    fractionX -= Double(Int32(fractionX))
+    fractionY -= Double(Int32(fractionY))
     x = max(0, min(w - 1, nx))
     y = max(0, min(h - 1, ny))
     if !locked && buttons == 0 {
@@ -268,6 +281,10 @@ final class NativeInput {
     if down && chord && code == 115 {
       home()
       return true
+    }
+    if row >= 0 && hub_active() != row && pref("mode") == "Auto" {
+      home()
+      return false
     }
     if row >= 0 && (hub_active() != row || IsSecureEventInputEnabled()) {
       trip("输入目标不可用")

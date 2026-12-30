@@ -56,10 +56,19 @@ struct Device {
   bool aligned = false;
   uint64_t pingAt = 0, lastReply = 0;
   bool heartbeat = false;
+  int edgeMask = 0;
   Bytes lastMove;
   void flushMove() {
     if (!lastMove.empty()) {
-      input.event(lastMove, speed, false);
+      input.event(lastMove, direct() ? 1.0 : speed, false);
+      if (direct() && phone && !input.buttons) {
+        int x = u16(lastMove, 4), y = u16(lastMove, 6);
+        int mask = (x == 0 ? 1 : x == width-1 ? 2 : 0) |
+                   (y == 0 ? 4 : y == height-1 ? 8 : 0);
+        if (mask & ~edgeMask)
+          phone->send(command(10, word(x) + word(y) + word(width) + word(height)));
+        edgeMask = mask;
+      }
       lastMove.clear();
     }
   }
@@ -94,6 +103,8 @@ struct Device {
     flushAt = now() + 160;
     return true;
   }
+  string transport, ticket, backup;
+  bool wired = false;
   string id, name, state = "等待设备", error;
   int edge = 0, width = 800, height = 800, delay = 1;
   int side = -1, offset = 0, mm = 0;
@@ -117,7 +128,7 @@ struct Device {
     if (phone)
       phone->send(command(2, b));
     else if (ble)
-      ble(id.c_str(), (const uint8_t *)b.data(), int(b.size()));
+      ble(backup.empty() ? id.c_str() : backup.c_str(), (const uint8_t *)b.data(), int(b.size()));
     else if (usb && libusb_control_transfer(usb, 0x40, 57, 0, 0,
                                             (unsigned char *)b.data(),
                                             uint16_t(b.size()), 100) < 0)
@@ -176,7 +187,12 @@ struct Device {
       libusb_close(usb);
       usb = nullptr;
     }
-    ble = nullptr;
+    if (!running || backup.empty()) {
+      ble = nullptr;
+      backup.clear();
+    } else if (ble) {
+      online = true;
+    }
     state = "离线";
     error.clear();
   }
@@ -224,6 +240,7 @@ struct Device {
     }
     if (op == "CINN" && phone && b.size() >= 8 && !input.buttons) {
       aligned = false;
+      edgeMask = 0;
       int x = std::min(width - 1, u16(b, 4)),
           y = std::min(height - 1, u16(b, 6));
       // Snap the crossed axis, retaining the coordinate along the seam.
@@ -239,7 +256,7 @@ struct Device {
       }
       phone->send(command(8, word(x) + word(y) + word(width) + word(height)));
     }
-    input.event(b, speed, prefs["invert"] == "1");
+    input.event(b, direct() && phone ? 1.0 : speed, prefs["invert"] == "1");
   }
   void tick() {
     flushMove();
@@ -266,6 +283,8 @@ struct Device {
     if (direct()) {
       ready = phone ? heartbeat : (usb || ble);
       state = ready ? "已连接" : "等待心跳";
+      if (ready && prefs["mode"] == "Auto")
+        state += phone ? (wired ? " · USB" : " · Wi-Fi") : " · 蓝牙";
       return;
     }
     if (peer) {
@@ -398,12 +417,19 @@ void acceptPhone(uv_stream_t *serverSocket, int rc) {
           s->close();
           return;
         }
-        id = "ADB " + line.substr(10);
+        auto tag = line.substr(10);
+        id = "ADB " + tag;
+        if (prefs["mode"] == "Auto") {
+          id.clear();
+          for (auto &entry : devices)
+            if (!tag.empty() && entry->ticket == tag) id = entry->id;
+        }
         auto d = find(id);
         if (!d || !d->opening || d->phone) {
           s->close();
           return;
         }
+        if (d->ble) d->stop();
         d->phone = s;
         d->pingAt = 0;
         d->input.tapSpace = true;
@@ -480,7 +506,7 @@ void setupADB(string serial, int step, int generation) {
   if (!d || !d->opening)
     return;
   string jar = "PtrRelay.jar";
-  std::vector<string> args = {adb, "-s", serial};
+  std::vector<string> args = {adb, "-s", d->transport.empty() ? serial : d->transport};
   if (step == -1)
     args.insert(args.end(),
                 {"shell", "settings", "get", "global", "device_name"});
@@ -491,7 +517,7 @@ void setupADB(string serial, int step, int generation) {
                              "tcp:" + std::to_string(uhidPort())});
   if (step == 2)
     args.insert(args.end(), {"shell", "CLASSPATH=/data/local/tmp/" + jar,
-                             "app_process", "/", "PtrRelay", serial});
+                             "app_process", "/", "PtrRelay", d->ticket.empty() ? serial : d->ticket});
   Child::start(args, [serial, step, generation,
                       token = d->attempt](int status, string output) {
     if (generation != epoch)
@@ -515,7 +541,7 @@ void setupADB(string serial, int step, int generation) {
       d->opening = false;
       d->adbRetry = now() + (1000u << std::min(d->failures++, 4));
       nextScan = std::min(nextScan, d->adbRetry);
-      d->fail("ADB 服务启动失败，将自动重试");
+      if (!d->ble) d->fail("ADB 服务启动失败，将自动重试");
     } else
       setupADB(serial, step + 1, generation);
   });
@@ -805,8 +831,11 @@ void hub_start(int on) {
     reloading = false;
     ++epoch;
     scanning = false;
-    for (auto &d : devices)
+    for (auto &d : devices) {
       d->detach();
+      d->transport.clear();
+      d->ticket.clear();
+    }
     if (listener) {
       listener->close();
       listener = nullptr;
@@ -854,7 +883,7 @@ void hub_tick() {
       return d->enabled && !d->phone && d->id.rfind("ADB ", 0) == 0;
     });
     nextScan = now() + (missing ? 1500 : 5000);
-    if (nativeHost && (prefs["mode"] == "Bluetooth" || prefs["mode"] == "BluetoothADB")) {
+    if (nativeHost && (prefs["mode"] == "Auto" || prefs["mode"] == "Bluetooth" || prefs["mode"] == "BluetoothADB")) {
       nextScan = UINT64_MAX;
     } else if (prefs["mode"] == "AOA") {
       if (prefs["autoUSB"] == "1")
@@ -908,6 +937,10 @@ int hub_running() { return running; }
 const char *hub_adb_path() { return adb.c_str(); }
 const char *hub_get(const char *k) { return prefs[k].c_str(); }
 void hub_set(const char *k, const char *v) {
+  if (!running && string(k) == "mode" && prefs[k] != v &&
+      (prefs[k] == "Auto" || string(v) == "Auto")) {
+    devices.clear();
+  }
   prefs[k] = v;
   persist();
 }
@@ -1204,6 +1237,7 @@ int hub_literal(int row, int enabled) {
   d->pendingText.clear();
   return 1;
 }
+int hub_uhid(int r) { return at(r) && at(r)->phone != nullptr; }
 int hub_aligned(int row) { return at(row) && at(row)->aligned; }
 int hub_literal_enabled(int row) { return at(row) && at(row)->literal; }
 void hub_clipboard(const char *(*cb)()) { clipboard = cb; }
@@ -1211,7 +1245,45 @@ const uint8_t *hub_descriptor(int *size) {
   *size = sizeof descriptor;
   return descriptor;
 }
+// The macOS discovery worker resolves all transports to one immutable
+// hardware ID. Only the main loop changes the live session.
+void hub_route(const char *identity, const char *endpoint, int wired) {
+  if (!running || prefs["mode"] != "Auto" || !identity || !*identity || !endpoint)
+    return;
+  auto id = "ADB " + string(identity);
+  auto d = *endpoint ? add(id) : find(id);
+  if (!d) return;
+  if (d->transport != endpoint) {
+    if (d->phone || !d->ble) d->detach();
+    d->opening = false;
+    d->transport = endpoint;
+    d->ticket.clear();
+    d->adbRetry = 0;
+    d->failures = 0;
+  }
+  if (!*endpoint || !d->enabled || d->phone || now() < d->adbRetry ||
+      (d->opening && now() < d->attempt) || !listenPhone()) return;
+  d->wired = wired != 0;
+  d->opening = true;
+  d->error.clear();
+  d->state = wired ? "正在连接 USB" : "正在连接 Wi-Fi";
+  d->attempt = std::max(d->attempt + 1, now() + 15000);
+  d->ticket = string(identity) + "-" + std::to_string(uv_hrtime());
+  setupADB(identity, -1, epoch);
+}
+int hub_route_failed(const char *identity) {
+  auto d = find("ADB " + string(identity));
+  return d && d->failures > 0 && !d->phone && !d->opening;
+}
+int hub_backup(const char *identity, const char *key) {
+  auto d = find("ADB " + string(identity));
+  if (!d || !running || prefs["mode"] != "Auto") return 0;
+  d->backup = "BLE " + string(key);
+  return 1;
+}
 int hub_bluetooth_name(const char *id, const char *name) {
+  for (auto &entry : devices)
+    if (entry->backup == "BLE " + string(id)) return 1;
   auto d = find("BLE " + string(id));
   if (!d || !d->online) return 0;
   d->name = name && *name ? name : "蓝牙设备";
@@ -1219,6 +1291,18 @@ int hub_bluetooth_name(const char *id, const char *name) {
 }
 void hub_ble(const char *id, int connected,
              void (*send)(const char *, const uint8_t *, int)) {
+  for (auto &entry : devices) {
+    if (entry->backup != "BLE " + string(id)) continue;
+    if (!connected) {
+      if (!entry->phone) entry->stop();
+      entry->backup.clear();
+    }
+    entry->ble = connected ? send : nullptr;
+    entry->online = entry->phone || entry->ble;
+    if (connected) entry->error.clear();
+    return;
+  }
+  if (prefs["mode"] == "Auto") return;
   auto d = connected ? add("BLE " + string(id)) : find("BLE " + string(id));
   if (!d)
     return;

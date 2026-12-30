@@ -269,6 +269,32 @@ public final class PtrRelay {
             return exact;
         }
 
+        // Logical coordinates can saturate before Android acceleration has
+        // carried the real cursor to the edge. Correct only the saturated axes.
+        void edge(FileDescriptor fd, byte[] body, DataInputStream stream) throws Exception {
+            DisplayMetrics m = metrics;
+            if (m == null || fd == null || body.length != 8) return;
+            ByteBuffer packet = ByteBuffer.wrap(body);
+            int x = packet.getShort() & 65535, y = packet.getShort() & 65535;
+            int w = packet.getShort() & 65535, h = packet.getShort() & 65535;
+            if (w < 2 || h < 2 || x >= w || y >= h) return;
+            int dx = x == 0 ? -127 : x == w-1 ? 127 : 0;
+            int dy = y == 0 ? -127 : y == h-1 ? 127 : 0;
+            if (dx != 0) { aimX = dx < 0 ? 0 : m.widthPixels-1; previousX = 0; }
+            if (dy != 0) { aimY = dy < 0 ? 0 : m.heightPixels-1; previousY = 0; }
+            for (int i = 0; i < 6 && metrics == m && (dx != 0 || dy != 0); i++) {
+                android.graphics.PointF point = position == null ? null : read();
+                if (point != null) {
+                    if (Math.abs(aimX - point.x) < 1) dx = 0;
+                    if (Math.abs(aimY - point.y) < 1) dy = 0;
+                    if (dx == 0 && dy == 0) break;
+                }
+                move(fd, dx, dy);
+                if (stream.available() > 0 || point == null) break;
+                Thread.sleep(2);
+            }
+        }
+
         // Integrate logical deltas, including the desktop speed preference.
         // Correct the next HID report from measured travel rather than applying
         // a second density multiplier on top of Android mouse acceleration.
@@ -383,6 +409,10 @@ public final class PtrRelay {
                             nativeSession = true;
                         }
                         replies.println("pong");
+                        continue;
+                    }
+                    if (op == 10) {
+                        cursor.edge(hid, body, input);
                         continue;
                     }
                     if (op == 8) {

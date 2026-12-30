@@ -64,8 +64,12 @@ int hub_sync_row(void);
 int hub_copy(int row, const char *text);
 int hub_literal(int row, int enabled);
 int hub_aligned(int row);
+int hub_uhid(int row);
 int hub_literal_enabled(int row);
 void hub_clipboard(const char *(*readText)(void));
+void hub_route(const char *identity, const char *endpoint, int wired);
+int hub_route_failed(const char *identity);
+int hub_backup(const char *identity, const char *key);
 int hub_bluetooth_name(const char *id, const char *name);
 void hub_ble(const char *id, int connected,
              void (*send)(const char *, const uint8_t *, int));

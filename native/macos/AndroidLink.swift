@@ -28,13 +28,13 @@ enum AndroidLink {
     }
   }
 
-  static func check(adb: String, pad: String, mac: String, name: String) -> Bool {
+  static func check(adb: String, route: String? = nil, pad: String, mac: String, name: String) -> Bool {
     guard adb.hasPrefix("/") else { return false }
     let task = Process(), pipe = Pipe()
     task.executableURL = URL(fileURLWithPath: adb)
     // Without an explicit target adb refuses ambiguous device selections.
     var args = [String]()
-    if let serial = ProcessInfo.processInfo.environment["PTRRELAY_SERIAL"], !serial.isEmpty {
+    if let serial = route ?? ProcessInfo.processInfo.environment["PTRRELAY_SERIAL"], !serial.isEmpty {
       args = ["-s", serial]
     }
     task.arguments = args + ["shell", "settings get secure bluetooth_address && dumpsys bluetooth_manager | grep -E '^(shim::record| *[[:xdigit:]Xx:]+\\(Public)'"]
